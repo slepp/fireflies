@@ -278,6 +278,7 @@ module fireflies (
     reg [5:0] haas_offset;
     localparam HAAS_DELAY_MAX = 6'd17;  // ~0.36 ms at 46.875 kHz
     localparam HAAS_DELAY_MIN = 6'd3;
+    wire [15:0] haas_rd;
 
     SB_RAM40_4K #(
         .WRITE_MODE(0),
