@@ -39,6 +39,7 @@ module musicbox (
     assign step_edge[4] = timer[19] & ~prev_trig[4];
 
     // ── Voice State ──────────────────────────────────────────────
+    localparam [2:0] REST_THRESH = 3'd5;  // notes 0-4 sound, 5-7 silent
     reg [15:0] tone [0:4];   // 16-bit tone phase accumulators
     reg [15:0] atw  [0:4];   // Audio tuning words (loaded from scale BRAM)
     reg  [7:0] env  [0:4];   // Envelope amplitude (255=max, decays to 0)
@@ -114,16 +115,12 @@ module musicbox (
 
     // Shift-based volume scaling from envelope
     wire [2:0] vol_sel = ch_env[7:5];
+    wire [2:0] vol_shift = 3'd7 - vol_sel;
     wire signed [15:0] product = (vol_sel == 3'd0) ? 16'sd0 :
-                                  (vol_sel == 3'd1) ? $signed(wave_out) >>> 6 :
-                                  (vol_sel == 3'd2) ? $signed(wave_out) >>> 5 :
-                                  (vol_sel == 3'd3) ? $signed(wave_out) >>> 4 :
-                                  (vol_sel == 3'd4) ? $signed(wave_out) >>> 3 :
-                                  (vol_sel == 3'd5) ? $signed(wave_out) >>> 2 :
-                                  (vol_sel == 3'd6) ? $signed(wave_out) >>> 1 :
-                                                      $signed(wave_out);
+                                  ($signed(wave_out) >>> vol_shift);
 
     // ── Audio: Mix & Haas Stereo ─────────────────────────────────
+    localparam HAAS_DELAY = 6'd17;  // ~0.36 ms at 46.875 kHz
     reg signed [15:0] mix_acc;
     reg  [5:0] haas_wr;
     wire [15:0] haas_rd;
@@ -132,7 +129,7 @@ module musicbox (
         .WRITE_MODE(0), .READ_MODE(0)
     ) haas_ram (
         .RDATA(haas_rd),
-        .RADDR({2'b0, haas_wr + 6'd17, 3'b0}),  // Fixed ~1ms Haas delay
+        .RADDR({2'b0, haas_wr + HAAS_DELAY, 3'b0}),
         .RCLK(clk), .RCLKE(1'b1), .RE(1'b1),
         .WDATA(mix_acc),
         .WADDR({2'b0, haas_wr, 3'b0}),
@@ -147,25 +144,29 @@ module musicbox (
     reg [15:0] i2s_shift;
 
     // ── LED: brightness from envelope ────────────────────────────
-    assign led[0] = (env[0] > pwm);
-    assign led[1] = (env[1] > pwm);
-    assign led[2] = (env[2] > pwm);
-    assign led[3] = (env[3] > pwm);
-    assign led[4] = (env[4] > pwm);
+    genvar gi;
+    generate
+        for (gi = 0; gi < 5; gi = gi + 1) begin : led_pwm
+            assign led[gi] = (env[gi] > pwm);
+        end
+    endgenerate
 
     // ── ATW load pipeline ────────────────────────────────────────
     // step_edge fires → set scale_addr → 1 clock later → capture scale_out
     reg [4:0] atw_load;  // One-hot: which voice's ATW to load next clock
 
     // ── Power-On State ───────────────────────────────────────────
+    integer ii;
     initial begin
         pwm       = 0;
         timer     = 0;
         lfsr      = 16'hACE1;
         prev_trig = 0;
-        tone[0] = 0; tone[1] = 0; tone[2] = 0; tone[3] = 0; tone[4] = 0;
-        atw[0]  = 0; atw[1]  = 0; atw[2]  = 0; atw[3]  = 0; atw[4]  = 0;
-        env[0]  = 0; env[1]  = 0; env[2]  = 0; env[3]  = 0; env[4]  = 0;
+        for (ii = 0; ii < 5; ii = ii + 1) begin
+            tone[ii] = 0;
+            atw[ii]  = 0;
+            env[ii]  = 0;
+        end
         wave_addr = 0;
         mix_acc   = 0;
         haas_wr   = 0;
@@ -189,27 +190,27 @@ module musicbox (
 
         if (step_edge[0]) begin
             tone[0] <= 16'd0;
-            env[0]  <= (lfsr[2:0] < 3'd5) ? 8'd255 : 8'd0;
+            env[0]  <= (lfsr[2:0] < REST_THRESH) ? 8'd255 : 8'd0;
             scale_addr <= {2'd0, lfsr[2:0]};  // octave 3
             atw_load[0] <= 1'b1;
         end else if (step_edge[1]) begin
             tone[1] <= 16'd0;
-            env[1]  <= (lfsr[2:0] < 3'd5) ? 8'd255 : 8'd0;
+            env[1]  <= (lfsr[2:0] < REST_THRESH) ? 8'd255 : 8'd0;
             scale_addr <= {2'd1, lfsr[2:0]};  // octave 4
             atw_load[1] <= 1'b1;
         end else if (step_edge[2]) begin
             tone[2] <= 16'd0;
-            env[2]  <= (lfsr[2:0] < 3'd5) ? 8'd255 : 8'd0;
+            env[2]  <= (lfsr[2:0] < REST_THRESH) ? 8'd255 : 8'd0;
             scale_addr <= {2'd2, lfsr[2:0]};  // octave 5
             atw_load[2] <= 1'b1;
         end else if (step_edge[3]) begin
             tone[3] <= 16'd0;
-            env[3]  <= (lfsr[2:0] < 3'd5) ? 8'd255 : 8'd0;
+            env[3]  <= (lfsr[2:0] < REST_THRESH) ? 8'd255 : 8'd0;
             scale_addr <= {2'd2, lfsr[2:0]};  // octave 5
             atw_load[3] <= 1'b1;
         end else if (step_edge[4]) begin
             tone[4] <= 16'd0;
-            env[4]  <= (lfsr[2:0] < 3'd5) ? 8'd255 : 8'd0;
+            env[4]  <= (lfsr[2:0] < REST_THRESH) ? 8'd255 : 8'd0;
             scale_addr <= {2'd3, lfsr[2:0]};  // octave 6
             atw_load[4] <= 1'b1;
         end
