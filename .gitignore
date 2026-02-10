@@ -1,8 +1,8 @@
 # Build artifacts
-fireflies.json
-fireflies.asc
-fireflies.bin
-fireflies.rpt
+*.json
+*.asc
+*.bin
+*.rpt
 
 # Python
 __pycache__/
