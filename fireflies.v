@@ -183,10 +183,12 @@ module fireflies (
     end
 
     wire [15:0] tone_nxt = ch_tone + ch_atw;
-    // Envelope: soft attack (~1.8ms), slow decay (decrement by 1 for long tail)
+    // Envelope: soft attack (~1.8ms), slow decay for long tails (~86ms)
+    // Decay gated by timer[3:0] to run 16× slower than sample rate
+    wire decay_tick = (timer[3:0] == 4'd0);
     wire [7:0] env_nxt = (ch_bri > ch_env) ?
         ((ch_bri - ch_env > 8'd3) ? (ch_env + 8'd3) : ch_bri) :
-        ((ch_env > 8'd0) ? (ch_env - 8'd1) : 8'd0);
+        (decay_tick && ch_env > 8'd0) ? (ch_env - 8'd1) : ch_env;
     
     // Wavetable audio with shift-based volume, -3dB per channel
     wire [2:0] vol_sel = ch_env[7:5];
@@ -200,10 +202,11 @@ module fireflies (
                                                      $signed(wave_out);
 
     // ── Audio: Mix & Haas Stereo ─────────────────────────────────
-    // Left = direct mix, Right = 1ms delayed (47 samples at 46.875 kHz)
-    // Delay line in BRAM (uses 64 of 256 available slots)
+    // Dynamic Haas: wide stereo when scattered, tight when synchronized
+    // Unsync: 47 samples (~1ms), Synced: 3 samples (~64µs, near-mono)
     reg signed [15:0] mix_acc;
     reg [5:0] haas_wr;
+    reg [5:0] haas_offset;
     wire [15:0] haas_rd;
 
     SB_RAM40_4K #(
@@ -211,7 +214,7 @@ module fireflies (
         .READ_MODE(0)
     ) haas_ram (
         .RDATA(haas_rd),
-        .RADDR({2'b0, haas_wr + 6'd17, 3'b0}),  // wr+17 mod 64 = 47 samples back
+        .RADDR({2'b0, haas_wr + haas_offset, 3'b0}),
         .RCLK(clk),
         .RCLKE(1'b1),
         .RE(1'b1),
@@ -293,6 +296,7 @@ module fireflies (
         i2s_din   = 0;
         mix_acc   = 0;
         haas_wr   = 0;
+        haas_offset = 6'd17;  // start wide
         tx_sr     = 10'h3FF;   // UART idle high
         tx_bits   = 0;
         tx_div    = 0;
@@ -360,8 +364,15 @@ module fireflies (
         if (flash_rise[4]) tone[4] <= 16'd0;
 
         // ── Haas delay: BRAM write at pwm=7, pointer advance ────────
-        if (pwm == 8'd7)
+        if (pwm == 8'd7) begin
             haas_wr <= haas_wr + 1'd1;
+            // Gradually adjust Haas offset toward target
+            // Synced → narrow (3), Unsynced → wide (17=47 samples)
+            if (synced && haas_offset > 6'd3)
+                haas_offset <= haas_offset - 6'd1;
+            else if (!synced && haas_offset < 6'd17)
+                haas_offset <= haas_offset + 6'd1;
+        end
 
         // ── I2S: stereo — Left=direct, Right=Haas delayed ───────
         // LRCLK=pwm[7]: low=Left, high=Right
