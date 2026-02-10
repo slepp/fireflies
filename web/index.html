@@ -49,7 +49,7 @@ void main() {
     v_voice = a_fly.w;
     v_off   = a_quad;
 
-    float radius = 0.06 + v_bri * 0.12;
+    float radius = 0.03 + v_bri * 0.14;  // small when dim, big when bright
     vec2 pos = a_fly.xy * 2.0 - 1.0;
     vec2 off = a_quad * radius;
     off.x /= aspect;
@@ -95,7 +95,7 @@ const VULN_START    = 0.5;
 const DISRUPTION_S  = 45.0;
 const DT            = 1 / 60;
 
-const COUP = [0.031, 0.016, 0.008, 0.004];
+const COUP = [0.0025, 0.0012, 0.0006, 0.0003];  // scaled for 150 flies
 
 const NOTE_FREQS = [
     220.00, 261.63, 293.66, 329.63, 392.00,
@@ -109,6 +109,8 @@ const phases     = new Float32Array(NUM_FLIES);
 const freqs      = new Float32Array(NUM_FLIES);
 const posX       = new Float32Array(NUM_FLIES);
 const posY       = new Float32Array(NUM_FLIES);
+const velX       = new Float32Array(NUM_FLIES);  // drift velocity
+const velY       = new Float32Array(NUM_FLIES);
 const brightness = new Float32Array(NUM_FLIES);
 const wasFlash   = new Uint8Array(NUM_FLIES);
 const voiceFlag  = new Uint8Array(NUM_FLIES);
@@ -118,9 +120,14 @@ let simTime = 0, synced = false;
 function initFlies() {
     for (let i = 0; i < NUM_FLIES; i++) {
         phases[i] = Math.random();
-        freqs[i]  = 0.62 + Math.random() * 0.06;
-        posX[i]   = 0.05 + Math.random() * 0.9;
-        posY[i]   = 0.05 + Math.random() * 0.9;
+        freqs[i]  = 0.55 + Math.random() * 0.15;  // wider frequency spread
+        posX[i]   = 0.08 + Math.random() * 0.84;
+        posY[i]   = 0.08 + Math.random() * 0.84;
+        // Random slow drift direction
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 0.003 + Math.random() * 0.006;
+        velX[i] = Math.cos(angle) * speed;
+        velY[i] = Math.sin(angle) * speed;
     }
     const step = Math.floor(NUM_FLIES / NUM_VOICES);
     for (let v = 0; v < NUM_VOICES; v++) voiceFlag[v * step] = 1;
@@ -152,7 +159,7 @@ function simStep(dt) {
         wasFlash[i] = inFlash ? 1 : 0;
     }
 
-    // Advance + couple
+    // Advance + couple + move
     for (let i = 0; i < NUM_FLIES; i++) {
         if (phases[i] >= VULN_START && phases[i] < FLASH_START && flashCount > 0)
             phases[i] += (flashCount - flashRise[i]) * coupStr;
@@ -160,9 +167,45 @@ function simStep(dt) {
         phases[i] += freqs[i] * dt;
         if (phases[i] >= 1) phases[i] -= 1;
 
-        brightness[i] = phases[i] >= FLASH_START
-            ? 1.0 - (phases[i] - FLASH_START) / (1.0 - FLASH_START)
-            : 0;
+        // ── Smooth brightness curve ──
+        // 0.0–0.5:  dim ambient (0.03–0.04)
+        // 0.5–0.875: gentle ramp up (0.04–0.25)
+        // 0.875–0.92: bright flash peak (0.25–1.0)
+        // 0.92–1.0:  fade out (1.0–0.03)
+        const p = phases[i];
+        if (p < VULN_START) {
+            brightness[i] = 0.03;  // barely visible ambient
+        } else if (p < FLASH_START) {
+            // Slow ramp from ambient to warm glow
+            const t = (p - VULN_START) / (FLASH_START - VULN_START);
+            brightness[i] = 0.03 + t * t * 0.22;  // quadratic ease-in
+        } else if (p < 0.92) {
+            // Flash peak
+            const t = (p - FLASH_START) / (0.92 - FLASH_START);
+            brightness[i] = 0.25 + t * 0.75;  // ramp to 1.0
+        } else {
+            // Fade out
+            const t = (p - 0.92) / (1.0 - 0.92);
+            brightness[i] = 1.0 - t * 0.97;  // back to ambient
+        }
+
+        // ── Gentle drift movement ──
+        posX[i] += velX[i] * dt;
+        posY[i] += velY[i] * dt;
+
+        // Bounce softly off edges
+        if (posX[i] < 0.03 || posX[i] > 0.97) velX[i] *= -1;
+        if (posY[i] < 0.03 || posY[i] > 0.97) velY[i] *= -1;
+        posX[i] = Math.max(0.01, Math.min(0.99, posX[i]));
+        posY[i] = Math.max(0.01, Math.min(0.99, posY[i]));
+
+        // Occasional random nudge to drift direction
+        if (Math.random() < 0.002) {
+            const angle = Math.random() * Math.PI * 2;
+            const speed = 0.003 + Math.random() * 0.006;
+            velX[i] = Math.cos(angle) * speed;
+            velY[i] = Math.sin(angle) * speed;
+        }
     }
 
     // Sync detection (wraparound-safe spread)
@@ -270,27 +313,24 @@ window.addEventListener('resize', resize);
 resize();
 
 function render() {
-    let n = 0;
+    // Always render all flies (they have ambient glow)
     for (let i = 0; i < NUM_FLIES; i++) {
-        if (brightness[i] < 0.001) continue;
-        flyData[n++] = posX[i];
-        flyData[n++] = posY[i];
-        flyData[n++] = brightness[i];
-        flyData[n++] = voiceFlag[i];
+        flyData[i * 4 + 0] = posX[i];
+        flyData[i * 4 + 1] = posY[i];
+        flyData[i * 4 + 2] = brightness[i];
+        flyData[i * 4 + 3] = voiceFlag[i];
     }
-    const count = n / 4;
 
     gl.clearColor(0.005, 0.008, 0.015, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (count === 0) return;
 
     gl.bindVertexArray(vao);
     gl.uniform2f(uRes, canvas.width, canvas.height);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, flyBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, flyData.subarray(0, n));
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, flyData.subarray(0, NUM_FLIES * 4));
 
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, NUM_FLIES);
     gl.bindVertexArray(null);
 }
 
