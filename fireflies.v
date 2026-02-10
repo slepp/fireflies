@@ -87,14 +87,14 @@ module fireflies (
     // Registered from pipeline. Updated once per round per firefly.
     reg  [4:0] in_flash;
     reg  [4:0] was_flash;
-    wire [4:0] flash_rise = in_flash & ~was_flash;
     wire fly_in_flash = (pha_hi_rd[15:13] == 3'b111);
-
-    // ── Coupling (serialized) ────────────────────────────────────
-    // Global popcount, per-firefly exclusion via subtraction
-    wire [2:0] flash_total = flash_rise[0] + flash_rise[1] + flash_rise[2]
-                           + flash_rise[3] + flash_rise[4];
-    wire fr_cur = flash_rise[fly_proc];
+    // ── Coupling (symmetric latch) ───────────────────────────────
+    // Latch rising edges once per round so all 5 pipeline slots see the
+    // same vector — without this, fly 0 only couples to fly 4.
+    reg [4:0] rise_latch;
+    wire [2:0] flash_total = rise_latch[0] + rise_latch[1] + rise_latch[2]
+                           + rise_latch[3] + rise_latch[4];
+    wire fr_cur = rise_latch[fly_proc];
 
     wire [2:0] coup_cnt = flash_total - {2'b0, fr_cur};
     wire fly_vuln = pha_cur[31] & ~fly_in_flash;
@@ -351,6 +351,7 @@ module fireflies (
         pipe_valid = 0;
         in_flash  = 0;
         was_flash = 0;
+        rise_latch = 0;
         for (ii = 0; ii < 5; ii = ii + 1) begin
             bright[ii] = 0;
             tone[ii]   = 0;
@@ -393,8 +394,11 @@ module fireflies (
         fly_proc  <= fly_raddr;
         pipe_valid <= 1'b1;
 
-        // Update was_flash once per 5-clock round (keeps flash_rise stable)
-        if (fly_proc == 3'd4) was_flash <= in_flash;
+        // Update was_flash + symmetric rise_latch once per 5-clock round
+        if (fly_proc == 3'd4) begin
+            rise_latch <= in_flash & ~was_flash;
+            was_flash  <= in_flash;
+        end
 
         // Pipeline: update in_flash + bright from BRAM read
         if (pipe_valid) begin
@@ -424,7 +428,7 @@ module fireflies (
         // ── Melody: load 5 notes from scale BRAM on sync flash ──
         // CA bits select note (0-4 sound, 5-7 rest), fixed octave per voice.
         // Pipeline: mel_load 1=set addr, 2-6=capture prev + set next addr.
-        if (synced && |flash_rise && mel_load == 3'd0)
+        if (synced && |rise_latch && mel_load == 3'd0)
             mel_load <= 3'd1;
 
         if (mel_load != 3'd0) begin
@@ -473,11 +477,11 @@ module fireflies (
         end
 
         // Zero-crossing: reset tone phase at flash onset
-        if (flash_rise[0]) tone[0] <= 16'd0;
-        if (flash_rise[1]) tone[1] <= 16'd0;
-        if (flash_rise[2]) tone[2] <= 16'd0;
-        if (flash_rise[3]) tone[3] <= 16'd0;
-        if (flash_rise[4]) tone[4] <= 16'd0;
+        if (rise_latch[0]) tone[0] <= 16'd0;
+        if (rise_latch[1]) tone[1] <= 16'd0;
+        if (rise_latch[2]) tone[2] <= 16'd0;
+        if (rise_latch[3]) tone[3] <= 16'd0;
+        if (rise_latch[4]) tone[4] <= 16'd0;
 
         // ── Haas delay: BRAM write at pwm=7, pointer advance ────────
         if (pwm == 8'd7) begin
