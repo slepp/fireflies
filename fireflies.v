@@ -242,14 +242,9 @@ module fireflies (
         ((ch_env > 8'd0) ? (ch_env - 8'd1) : 8'd0);
 
     wire [2:0] vol_sel = ch_env[7:5];
+    wire [2:0] vol_shift = 3'd7 - vol_sel;
     wire signed [15:0] product = (vol_sel == 3'd0) ? 16'sd0 :
-                                  (vol_sel == 3'd1) ? $signed(wave_out) >>> 6 :
-                                  (vol_sel == 3'd2) ? $signed(wave_out) >>> 5 :
-                                  (vol_sel == 3'd3) ? $signed(wave_out) >>> 4 :
-                                  (vol_sel == 3'd4) ? $signed(wave_out) >>> 3 :
-                                  (vol_sel == 3'd5) ? $signed(wave_out) >>> 2 :
-                                  (vol_sel == 3'd6) ? $signed(wave_out) >>> 1 :
-                                                      $signed(wave_out);
+                                  ($signed(wave_out) >>> vol_shift);
 
     // ── Audio: Mix & Haas Stereo ─────────────────────────────────
     reg signed [15:0] mix_l, mix_r;
