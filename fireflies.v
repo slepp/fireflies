@@ -74,8 +74,14 @@ module fireflies (
     generate for (g = 0; g < 5; g = g + 1) begin : br
         // Simplified exponential flash profile
         wire [7:0] pos = phase[g][28:21];
-        assign bright[g] = in_flash[g] ? 
-            (pos[7:4] == 4'd0 ? 8'd255 : (8'd255 >> pos[7:5])) : 8'd0;
+        wire [7:0] bri_val = (pos[7:5] == 3'd0) ? 8'd255 :
+                             (pos[7:5] == 3'd1) ? 8'd127 :
+                             (pos[7:5] == 3'd2) ? 8'd63  :
+                             (pos[7:5] == 3'd3) ? 8'd31  :
+                             (pos[7:5] == 3'd4) ? 8'd15  :
+                             (pos[7:5] == 3'd5) ? 8'd7   :
+                             (pos[7:5] == 3'd6) ? 8'd3   : 8'd1;
+        assign bright[g] = in_flash[g] ? bri_val : 8'd0;
         assign led[g] = (bright[g] > pwm);
     end endgenerate
 
@@ -183,12 +189,10 @@ module fireflies (
     end
 
     wire [15:0] tone_nxt = ch_tone + ch_atw;
-    // Envelope: soft attack (~1.8ms), slow decay for long tails (~86ms)
-    // Decay gated by timer[3:0] to run 16× slower than sample rate
-    wire decay_tick = (timer[3:0] == 4'd0);
+    // Envelope: soft attack (~1.8ms), ~100ms decay tail via slower update
     wire [7:0] env_nxt = (ch_bri > ch_env) ?
         ((ch_bri - ch_env > 8'd3) ? (ch_env + 8'd3) : ch_bri) :
-        (decay_tick && ch_env > 8'd0) ? (ch_env - 8'd1) : ch_env;
+        ((ch_env > 8'd0) ? (ch_env - 8'd1) : 8'd0);
     
     // Wavetable audio with shift-based volume, -3dB per channel
     wire [2:0] vol_sel = ch_env[7:5];
@@ -347,11 +351,16 @@ module fireflies (
         // ── Audio: serialized tone processing (1 ch/clk, pwm 1–5) ───
         if (pwm[7:3] == 5'd0) begin
             case (pwm[2:0])
-                3'd1: begin tone[0]<=tone_nxt; env[0]<=env_nxt; mix_acc<=product;           end
-                3'd2: begin tone[1]<=tone_nxt; env[1]<=env_nxt; mix_acc<=mix_acc+product;   end
-                3'd3: begin tone[2]<=tone_nxt; env[2]<=env_nxt; mix_acc<=mix_acc+product;   end
-                3'd4: begin tone[3]<=tone_nxt; env[3]<=env_nxt; mix_acc<=mix_acc+product;   end
-                3'd5: begin tone[4]<=tone_nxt; env[4]<=env_nxt; mix_acc<=mix_acc+product;   end
+                3'd1: begin tone[0]<=tone_nxt; mix_acc<=product;
+                    if (ch_bri > ch_env || &timer[11:8]) env[0]<=env_nxt; end
+                3'd2: begin tone[1]<=tone_nxt; mix_acc<=mix_acc+product;
+                    if (ch_bri > ch_env || &timer[11:8]) env[1]<=env_nxt; end
+                3'd3: begin tone[2]<=tone_nxt; mix_acc<=mix_acc+product;
+                    if (ch_bri > ch_env || &timer[11:8]) env[2]<=env_nxt; end
+                3'd4: begin tone[3]<=tone_nxt; mix_acc<=mix_acc+product;
+                    if (ch_bri > ch_env || &timer[11:8]) env[3]<=env_nxt; end
+                3'd5: begin tone[4]<=tone_nxt; mix_acc<=mix_acc+product;
+                    if (ch_bri > ch_env || &timer[11:8]) env[4]<=env_nxt; end
                 default: ;
             endcase
         end
