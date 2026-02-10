@@ -51,7 +51,7 @@ module fireflies (
     // Phase-gated: only advance fireflies in the upper half of their
     // cycle (approaching the flash zone) and NOT already flashing.
     // This breaks the symmetry that would otherwise cause coupling
-    // to cancel out over a full cycle. 2^27 per kick (~3.1%).
+    // to cancel out over a full cycle. Variable coupling strength.
     wire [31:0] coup [0:4];
     generate for (g = 0; g < 5; g = g + 1) begin : cp
         wire vuln = phase[g][31] & ~in_flash[g]; // upper half, not flashing
@@ -61,7 +61,13 @@ module fireflies (
         wire c3 = (g != 3) & flash_rise[3];
         wire c4 = (g != 4) & flash_rise[4];
         wire [2:0] cnt = c0 + c1 + c2 + c3 + c4;
-        assign coup[g] = vuln ? {2'b0, cnt, 27'b0} : 32'd0;
+        // Variable coupling strength — sweeps through 4 levels over ~45s
+        wire [1:0] cs = timer[28:27];
+        wire [31:0] coup_base = (cs == 2'd0) ? {2'b0, cnt, 27'b0} :
+                                (cs == 2'd1) ? {3'b0, cnt, 26'b0} :
+                                (cs == 2'd2) ? {4'b0, cnt, 25'b0} :
+                                               {5'b0, cnt, 24'b0};
+        assign coup[g] = vuln ? coup_base : 32'd0;
     end endgenerate
 
     // ── Brightness & PWM (46.875 kHz) ────────────────────────────
@@ -69,8 +75,11 @@ module fireflies (
     wire [7:0] bright [0:4];
 
     generate for (g = 0; g < 5; g = g + 1) begin : br
-        assign bright[g] = in_flash[g] ? (8'd255 - phase[g][28:21]) : 8'd0;
-        assign led[g]    = (bright[g] > pwm);
+        // Simplified exponential flash profile
+        wire [7:0] pos = phase[g][28:21];
+        assign bright[g] = in_flash[g] ? 
+            (pos[7:4] == 4'd0 ? 8'd255 : (8'd255 >> pos[7:5])) : 8'd0;
+        assign led[g] = (bright[g] > pwm);
     end endgenerate
 
     // ── I2S Clock Outputs ────────────────────────────────────────
@@ -82,15 +91,62 @@ module fireflies (
     // ── Audio: Tone Generators (16-bit DDS at 46.875 kHz) ────────
     // A minor pentatonic scale — natural, ambient, firefly-like
     reg [15:0] tone [0:4];
+    
+    // Default tuning (unsynchronized)
     localparam [15:0] ATW0 = 16'd615;   // A4 ≈ 440 Hz
     localparam [15:0] ATW1 = 16'd731;   // C5 ≈ 523 Hz
     localparam [15:0] ATW2 = 16'd821;   // D5 ≈ 587 Hz
     localparam [15:0] ATW3 = 16'd922;   // E5 ≈ 659 Hz
     localparam [15:0] ATW4 = 16'd1096;  // G5 ≈ 784 Hz
+    
+    // Synchronized chord voicing (Am chord with octave spread)
+    localparam [15:0] ATW0_SYNC = 16'd308;   // A3 ≈ 220 Hz (bass)
+    localparam [15:0] ATW1_SYNC = 16'd731;   // C5 ≈ 523 Hz (same)
+    localparam [15:0] ATW2_SYNC = 16'd922;   // E5 ≈ 659 Hz (was D5)
+    localparam [15:0] ATW3_SYNC = 16'd1096;  // G5 ≈ 784 Hz (was E5)
+    localparam [15:0] ATW4_SYNC = 16'd1230;  // A6 ≈ 880 Hz (sparkle)
 
-    // ── Audio: 1-Pole Low-Pass Filters (cutoff ≈ 2.1 kHz) ───────
-    // Softens square waves to warm, rounded tones
-    reg signed [15:0] filt [0:4];
+    // ── Audio: BRAM Sine Wavetable ──────────────────────────────
+    // 256 samples of sine wave, signed 8-bit stored in 16-bit words
+    // Using SB_RAM40_4K configured as 256x16
+    reg [7:0] wave_addr;
+    wire [15:0] wave_out;
+    
+    SB_RAM40_4K #(
+        .WRITE_MODE(0),
+        .READ_MODE(0),
+        .INIT_0(256'h002E002B002800250022001F001C0019001600130010000C0009000600030000),
+        .INIT_1(256'h0058005500530051004E004C0049004700440041003F003C0039003600330031),
+        .INIT_2(256'h0074007300710070006F006D006B006A00680066006400620060005E005C005A),
+        .INIT_3(256'h007F007F007F007E007E007E007D007D007C007B007A007A0079007800760075),
+        .INIT_4(256'h007600780079007A007A007B007C007D007D007E007E007E007F007F007F007F),
+        .INIT_5(256'h005C005E00600062006400660068006A006B006D006F00700071007300740075),
+        .INIT_6(256'h003300360039003C003F0041004400470049004C004E0051005300550058005A),
+        .INIT_7(256'h000300060009000C0010001300160019001C001F002200250028002B002E0031),
+        .INIT_8(256'hFFD2FFD5FFD8FFDBFFDEFFE1FFE4FFE7FFEAFFEDFFF0FFF4FFF7FFFAFFFD0000),
+        .INIT_9(256'hFFA8FFABFFADFFAFFFB2FFB4FFB7FFB9FFBCFFBFFFC1FFC4FFC7FFCAFFCDFFCF),
+        .INIT_A(256'hFF8CFF8DFF8FFF90FF91FF93FF95FF96FF98FF9AFF9CFF9EFFA0FFA2FFA4FFA6),
+        .INIT_B(256'hFF81FF81FF81FF82FF82FF82FF83FF83FF84FF85FF86FF86FF87FF88FF8AFF8B),
+        .INIT_C(256'hFF8AFF88FF87FF86FF86FF85FF84FF83FF83FF82FF82FF82FF81FF81FF81FF81),
+        .INIT_D(256'hFFA4FFA2FFA0FF9EFF9CFF9AFF98FF96FF95FF93FF91FF90FF8FFF8DFF8CFF8B),
+        .INIT_E(256'hFFCDFFCAFFC7FFC4FFC1FFBFFFBCFFB9FFB7FFB4FFB2FFAFFFADFFABFFA8FFA6),
+        .INIT_F(256'hFFFDFFFAFFF7FFF4FFF0FFEDFFEAFFE7FFE4FFE1FFDEFFDBFFD8FFD5FFD2FFCF)
+    ) wavetable (
+        .RDATA(wave_out),
+        .RADDR({3'b0, wave_addr}),
+        .RCLK(clk),
+        .RCLKE(1'b1),
+        .RE(1'b1),
+        .WDATA(16'b0),
+        .WADDR(11'b0),
+        .WCLK(clk),
+        .WCLKE(1'b0),
+        .WE(1'b0)
+    );
+
+    // ── Audio: Sync Detection & State ────────────────────────────
+    wire all_flash = &in_flash;
+    reg synced;
 
     // ── Audio: Soft-Attack Envelope ───────────────────────────────
     // Ramps amplitude up over ~1.8 ms (85 samples) at flash onset
@@ -101,31 +157,51 @@ module fireflies (
     // One channel per clock at pwm 1..5 — shares arithmetic across
     // all five voices instead of duplicating it five times.
     reg [15:0]        ch_tone;
-    reg signed [15:0] ch_filt;
     reg [7:0]         ch_bri;
     reg [7:0]         ch_env;
     reg [15:0]        ch_atw;
     always @(*) begin
         case (pwm[2:0])
-            3'd1:    begin ch_tone=tone[0]; ch_filt=filt[0]; ch_bri=bright[0]; ch_env=env[0]; ch_atw=ATW0; end
-            3'd2:    begin ch_tone=tone[1]; ch_filt=filt[1]; ch_bri=bright[1]; ch_env=env[1]; ch_atw=ATW1; end
-            3'd3:    begin ch_tone=tone[2]; ch_filt=filt[2]; ch_bri=bright[2]; ch_env=env[2]; ch_atw=ATW2; end
-            3'd4:    begin ch_tone=tone[3]; ch_filt=filt[3]; ch_bri=bright[3]; ch_env=env[3]; ch_atw=ATW3; end
-            default: begin ch_tone=tone[4]; ch_filt=filt[4]; ch_bri=bright[4]; ch_env=env[4]; ch_atw=ATW4; end
+            3'd1:    begin 
+                ch_tone = tone[0]; ch_bri = bright[0]; ch_env = env[0]; 
+                ch_atw = synced ? ATW0_SYNC : ATW0;
+            end
+            3'd2:    begin 
+                ch_tone = tone[1]; ch_bri = bright[1]; ch_env = env[1]; 
+                ch_atw = synced ? ATW1_SYNC : ATW1;
+            end
+            3'd3:    begin 
+                ch_tone = tone[2]; ch_bri = bright[2]; ch_env = env[2]; 
+                ch_atw = synced ? ATW2_SYNC : ATW2;
+            end
+            3'd4:    begin 
+                ch_tone = tone[3]; ch_bri = bright[3]; ch_env = env[3]; 
+                ch_atw = synced ? ATW3_SYNC : ATW3;
+            end
+            default: begin 
+                ch_tone = tone[4]; ch_bri = bright[4]; ch_env = env[4]; 
+                ch_atw = synced ? ATW4_SYNC : ATW4;
+            end
         endcase
     end
 
-    wire [15:0]        tone_nxt  = ch_tone + ch_atw;
+    wire [15:0] tone_nxt = ch_tone + ch_atw;
     // Envelope: ramp up by 3/sample (~1.8ms attack), snap down instantly
     wire [7:0] env_gap = ch_bri - ch_env;
     wire [7:0] env_nxt = (ch_bri > ch_env) ?
         ((env_gap > 8'd3) ? (ch_env + 8'd3) : ch_bri) : ch_bri;
-    // Use envelope (not raw brightness) for audio amplitude
-    // -6 dB per voice: shift envelope right by 1
-    wire signed [15:0] aud_raw   = ch_tone[15] ?
-        $signed({9'b0, ch_env[7:1]}) : -$signed({9'b0, ch_env[7:1]});
-    wire signed [15:0] aud_delta = aud_raw - ch_filt;
-    wire signed [15:0] filt_nxt  = ch_filt + (aud_delta >>> 2);
+    
+    // Wavetable audio: use simplified volume control
+    // Instead of full multiply, use bit shifts for 8 volume levels
+    wire [2:0] vol_sel = ch_env[7:5];  // Top 3 bits for volume
+    wire signed [15:0] product = (vol_sel == 3'd0) ? 16'sd0 :
+                                 (vol_sel == 3'd1) ? $signed(wave_out) >>> 6 :
+                                 (vol_sel == 3'd2) ? $signed(wave_out) >>> 5 :
+                                 (vol_sel == 3'd3) ? $signed(wave_out) >>> 4 :
+                                 (vol_sel == 3'd4) ? $signed(wave_out) >>> 3 :
+                                 (vol_sel == 3'd5) ? $signed(wave_out) >>> 2 :
+                                 (vol_sel == 3'd6) ? $signed(wave_out) >>> 1 :
+                                                     $signed(wave_out);
 
     // ── Audio: Mix Accumulator ───────────────────────────────────
     reg signed [15:0] mix_acc;
@@ -192,8 +268,9 @@ module fireflies (
         timer     = 29'd1;
         lfsr      = 16'hACE1;
         tone[0] = 0; tone[1] = 0; tone[2] = 0; tone[3] = 0; tone[4] = 0;
-        filt[0] = 0; filt[1] = 0; filt[2] = 0; filt[3] = 0; filt[4] = 0;
         env[0]  = 0; env[1]  = 0; env[2]  = 0; env[3]  = 0; env[4]  = 0;
+        wave_addr = 0;
+        synced    = 0;
         i2s_shift = 0;
         i2s_din   = 0;
         mix_acc   = 0;
@@ -213,6 +290,22 @@ module fireflies (
         lfsr      <= {lfsr[14:0], fb};
         was_flash <= in_flash;
 
+        // ── Sync detection: set when all flash, clear on disrupt ───
+        if (disrupt)
+            synced <= 1'b0;
+        else if (all_flash)
+            synced <= 1'b1;
+
+        // ── Wavetable address setup (one cycle ahead of processing) ──
+        case (pwm[2:0])
+            3'd0: wave_addr <= tone[0][15:8];
+            3'd1: wave_addr <= tone[1][15:8];
+            3'd2: wave_addr <= tone[2][15:8];
+            3'd3: wave_addr <= tone[3][15:8];
+            3'd4: wave_addr <= tone[4][15:8];
+            default: ;
+        endcase
+
         if (disrupt) begin
             // Scatter phases with LFSR-derived offsets
             phase[0] <= {lfsr,             16'h0000};
@@ -228,14 +321,14 @@ module fireflies (
             phase[4] <= phase[4] + TW4 + coup[4];
         end
 
-        // ── Audio: serialized tone/filter (1 ch/clk, pwm 1–5) ──────
+        // ── Audio: serialized tone processing (1 ch/clk, pwm 1–5) ───
         if (pwm[7:3] == 5'd0) begin
             case (pwm[2:0])
-                3'd1: begin tone[0]<=tone_nxt; filt[0]<=filt_nxt; env[0]<=env_nxt; mix_acc<=filt_nxt;           end
-                3'd2: begin tone[1]<=tone_nxt; filt[1]<=filt_nxt; env[1]<=env_nxt; mix_acc<=mix_acc+filt_nxt;   end
-                3'd3: begin tone[2]<=tone_nxt; filt[2]<=filt_nxt; env[2]<=env_nxt; mix_acc<=mix_acc+filt_nxt;   end
-                3'd4: begin tone[3]<=tone_nxt; filt[3]<=filt_nxt; env[3]<=env_nxt; mix_acc<=mix_acc+filt_nxt;   end
-                3'd5: begin tone[4]<=tone_nxt; filt[4]<=filt_nxt; env[4]<=env_nxt; mix_acc<=mix_acc+filt_nxt;   end
+                3'd1: begin tone[0]<=tone_nxt; env[0]<=env_nxt; mix_acc<=product;           end
+                3'd2: begin tone[1]<=tone_nxt; env[1]<=env_nxt; mix_acc<=mix_acc+product;   end
+                3'd3: begin tone[2]<=tone_nxt; env[2]<=env_nxt; mix_acc<=mix_acc+product;   end
+                3'd4: begin tone[3]<=tone_nxt; env[3]<=env_nxt; mix_acc<=mix_acc+product;   end
+                3'd5: begin tone[4]<=tone_nxt; env[4]<=env_nxt; mix_acc<=mix_acc+product;   end
                 default: ;
             endcase
         end
