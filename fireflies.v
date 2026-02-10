@@ -130,11 +130,13 @@ module fireflies (
     wire [7:0] fly_bri_val = 8'd255 >> fly_pos[7:5];
     wire [7:0] fly_bri = fly_in_flash ? fly_bri_val : 8'd0;
 
-    assign led[0] = (bright[0] > pwm);
-    assign led[1] = (bright[1] > pwm);
-    assign led[2] = (bright[2] > pwm);
-    assign led[3] = (bright[3] > pwm);
-    assign led[4] = (bright[4] > pwm);
+    // LED PWM: generate block for 5 identical comparators
+    genvar gi;
+    generate
+        for (gi = 0; gi < 5; gi = gi + 1) begin : led_pwm
+            assign led[gi] = (bright[gi] > pwm);
+        end
+    endgenerate
 
     // ── I2S Clock Outputs ────────────────────────────────────────
     assign i2s_mclk  = clk;
@@ -243,7 +245,8 @@ module fireflies (
     reg signed [15:0] mix_l, mix_r;
     reg [5:0] haas_wr;
     reg [5:0] haas_offset;
-    wire [15:0] haas_rd;
+    localparam HAAS_DELAY_MAX = 6'd17;  // ~0.36 ms at 46.875 kHz
+    localparam HAAS_DELAY_MIN = 6'd3;
 
     SB_RAM40_4K #(
         .WRITE_MODE(0),
@@ -268,6 +271,7 @@ module fireflies (
     reg [15:0] i2s_shift;
 
     // ── UART TX (115200 8N1) ─────────────────────────────────────
+    localparam BAUD_DIV = 12_000_000 / 115_200 - 1;  // = 103
     reg  [9:0] tx_sr;
     reg  [3:0] tx_bits;
     reg  [6:0] tx_div;
@@ -308,19 +312,22 @@ module fireflies (
     wire fb = lfsr[15] ^ lfsr[14] ^ lfsr[12] ^ lfsr[3];
 
     // ── Power-On State ───────────────────────────────────────────
+    integer ii;
     initial begin
         fly_raddr = 0;
         fly_proc  = 0;
         pipe_valid = 0;
         in_flash  = 0;
         was_flash = 0;
-        bright[0] = 0; bright[1] = 0; bright[2] = 0; bright[3] = 0; bright[4] = 0;
+        for (ii = 0; ii < 5; ii = ii + 1) begin
+            bright[ii] = 0;
+            tone[ii]   = 0;
+            env[ii]    = 0;
+        end
         disrupt_cnt = 0;
         pwm       = 8'd0;
         timer     = 29'd1;
         lfsr      = 16'hACE1;
-        tone[0] = 0; tone[1] = 0; tone[2] = 0; tone[3] = 0; tone[4] = 0;
-        env[0]  = 0; env[1]  = 0; env[2]  = 0; env[3]  = 0; env[4]  = 0;
         wave_addr = 0;
         synced    = 0;
         i2s_shift = 0;
@@ -328,7 +335,7 @@ module fireflies (
         mix_l     = 0;
         mix_r     = 0;
         haas_wr   = 0;
-        haas_offset = 6'd17;
+        haas_offset = HAAS_DELAY_MAX;
         tx_sr     = 10'h3FF;
         tx_bits   = 0;
         tx_div    = 0;
@@ -420,9 +427,9 @@ module fireflies (
         // ── Haas delay: BRAM write at pwm=7, pointer advance ────────
         if (pwm == 8'd7) begin
             haas_wr <= haas_wr + 1'd1;
-            if (synced && haas_offset > 6'd3)
+            if (synced && haas_offset > HAAS_DELAY_MIN)
                 haas_offset <= haas_offset - 6'd1;
-            else if (!synced && haas_offset < 6'd17)
+            else if (!synced && haas_offset < HAAS_DELAY_MAX)
                 haas_offset <= haas_offset + 6'd1;
         end
 
@@ -446,7 +453,7 @@ module fireflies (
 
         // ── UART TX: shift out at baud rate ──────────────────────
         if (tx_bits != 0) begin
-            if (tx_div == 7'd103) begin
+            if (tx_div == BAUD_DIV) begin
                 tx_div  <= 0;
                 tx_sr   <= {1'b1, tx_sr[9:1]};
                 tx_bits <= tx_bits - 1'd1;
