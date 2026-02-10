@@ -1,0 +1,16 @@
+set_io clk    21
+
+set_io led[0] 99
+set_io led[1] 98
+set_io led[2] 97
+set_io led[3] 96
+set_io led[4] 95
+
+# Pmod I2S2 DAC (top row of iCEstick PMOD header)
+set_io i2s_mclk  78
+set_io i2s_lrclk 79
+set_io i2s_sclk  80
+set_io i2s_din   81
+
+# FTDI Channel B UART (directly to host via USB as /dev/ttyUSB1)
+set_io uart_tx 8
