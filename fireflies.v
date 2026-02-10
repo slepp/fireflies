@@ -214,7 +214,7 @@ module fireflies (
         .READ_MODE(0)
     ) haas_ram (
         .RDATA(haas_rd),
-        .RADDR({4'b0, haas_wr, 3'b0}),
+        .RADDR({4'b0, haas_wr + 4'd1, 3'b0}),
         .RCLK(clk),
         .RCLKE(1'b1),
         .RE(1'b1),
