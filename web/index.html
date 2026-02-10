@@ -73,7 +73,7 @@ void main() {
 
     float glow = v_bri * exp(-d * 3.0);
     float core = v_bri * v_bri * max(0.0, 1.0 - d * 6.0);
-    float intensity = glow + core;
+    float intensity = (glow + core) * 0.45;  // cap peak brightness
 
     vec3 warmth = mix(
         vec3(1.0, 0.55, 0.12),
@@ -174,19 +174,16 @@ function simStep(dt) {
         // 0.92–1.0:  fade out (1.0–0.03)
         const p = phases[i];
         if (p < VULN_START) {
-            brightness[i] = 0.03;  // barely visible ambient
+            brightness[i] = 0.06;  // visible ambient
         } else if (p < FLASH_START) {
-            // Slow ramp from ambient to warm glow
             const t = (p - VULN_START) / (FLASH_START - VULN_START);
-            brightness[i] = 0.03 + t * t * 0.22;  // quadratic ease-in
+            brightness[i] = 0.06 + t * t * 0.24;  // gentle ramp
         } else if (p < 0.92) {
-            // Flash peak
             const t = (p - FLASH_START) / (0.92 - FLASH_START);
-            brightness[i] = 0.25 + t * 0.75;  // ramp to 1.0
+            brightness[i] = 0.30 + t * 0.70;
         } else {
-            // Fade out
             const t = (p - 0.92) / (1.0 - 0.92);
-            brightness[i] = 1.0 - t * 0.97;  // back to ambient
+            brightness[i] = 1.0 - t * 0.94;  // fade to ambient
         }
 
         // ── Gentle drift movement ──
@@ -321,7 +318,7 @@ function render() {
         flyData[i * 4 + 3] = voiceFlag[i];
     }
 
-    gl.clearColor(0.005, 0.008, 0.015, 1);
+    gl.clearColor(0.02, 0.025, 0.045, 1);  // warmer, brighter night sky
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     gl.bindVertexArray(vao);
