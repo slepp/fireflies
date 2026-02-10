@@ -61,12 +61,9 @@ module fireflies (
         wire c3 = (g != 3) & flash_rise[3];
         wire c4 = (g != 4) & flash_rise[4];
         wire [2:0] cnt = c0 + c1 + c2 + c3 + c4;
-        // Variable coupling strength — sweeps through 4 levels over ~45s
-        wire [1:0] cs = timer[28:27];
-        wire [31:0] coup_base = (cs == 2'd0) ? {2'b0, cnt, 27'b0} :
-                                (cs == 2'd1) ? {3'b0, cnt, 26'b0} :
-                                (cs == 2'd2) ? {4'b0, cnt, 25'b0} :
-                                               {5'b0, cnt, 24'b0};
+        // Variable coupling strength — 2 levels over ~45s cycle
+        wire [31:0] coup_base = timer[28] ? {4'b0, cnt, 25'b0} :
+                                            {2'b0, cnt, 27'b0};
         assign coup[g] = vuln ? coup_base : 32'd0;
     end endgenerate
 
@@ -203,10 +200,10 @@ module fireflies (
                                                      $signed(wave_out);
 
     // ── Audio: Mix & Haas Stereo ─────────────────────────────────
-    // Left = direct mix, Right = 16-sample delayed (~0.34ms Haas effect)
-    // Delay line in BRAM to save ~256 LCs vs register file
+    // Left = direct mix, Right = 1ms delayed (47 samples at 46.875 kHz)
+    // Delay line in BRAM (uses 64 of 256 available slots)
     reg signed [15:0] mix_acc;
-    reg [3:0] haas_wr;
+    reg [5:0] haas_wr;
     wire [15:0] haas_rd;
 
     SB_RAM40_4K #(
@@ -214,20 +211,19 @@ module fireflies (
         .READ_MODE(0)
     ) haas_ram (
         .RDATA(haas_rd),
-        .RADDR({4'b0, haas_wr + 4'd1, 3'b0}),
+        .RADDR({2'b0, haas_wr + 6'd17, 3'b0}),  // wr+17 mod 64 = 47 samples back
         .RCLK(clk),
         .RCLKE(1'b1),
         .RE(1'b1),
         .WDATA(mix_acc),
-        .WADDR({4'b0, haas_wr, 3'b0}),
+        .WADDR({2'b0, haas_wr, 3'b0}),
         .WCLK(clk),
         .WCLKE(1'b1),
         .WE(pwm == 8'd7)   // write complete mix, 1 cycle after last channel
     );
 
     wire signed [15:0] audio_l = mix_acc;
-    // Haas right channel at -6dB to keep it subtle
-    wire signed [15:0] audio_r = $signed(haas_rd) >>> 1;
+    wire signed [15:0] audio_r = $signed(haas_rd);
 
     // ── I2S Shift Register ───────────────────────────────────────
     reg [15:0] i2s_shift;
