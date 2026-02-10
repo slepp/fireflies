@@ -93,14 +93,7 @@ module fireflies (
     // Global popcount, per-firefly exclusion via subtraction
     wire [2:0] flash_total = flash_rise[0] + flash_rise[1] + flash_rise[2]
                            + flash_rise[3] + flash_rise[4];
-    reg fr_cur;
-    always @(*) case (fly_proc)
-        3'd0:    fr_cur = flash_rise[0];
-        3'd1:    fr_cur = flash_rise[1];
-        3'd2:    fr_cur = flash_rise[2];
-        3'd3:    fr_cur = flash_rise[3];
-        default: fr_cur = flash_rise[4];
-    endcase
+    wire fr_cur = flash_rise[fly_proc];
 
     wire [2:0] coup_cnt = flash_total - {2'b0, fr_cur};
     wire fly_vuln = pha_cur[31] & ~fly_in_flash;
