@@ -191,16 +191,16 @@ module fireflies (
         ((ch_bri - ch_env > 8'd3) ? (ch_env + 8'd3) : ch_bri) :
         ((ch_env > 8'd0) ? (ch_env - 8'd1) : 8'd0);
     
-    // Wavetable audio with shift-based volume, -6dB per channel (>>>1)
+    // Wavetable audio with shift-based volume, -3dB per channel
     wire [2:0] vol_sel = ch_env[7:5];
     wire signed [15:0] product = (vol_sel == 3'd0) ? 16'sd0 :
-                                 (vol_sel == 3'd1) ? $signed(wave_out) >>> 7 :
-                                 (vol_sel == 3'd2) ? $signed(wave_out) >>> 6 :
-                                 (vol_sel == 3'd3) ? $signed(wave_out) >>> 5 :
-                                 (vol_sel == 3'd4) ? $signed(wave_out) >>> 4 :
-                                 (vol_sel == 3'd5) ? $signed(wave_out) >>> 3 :
-                                 (vol_sel == 3'd6) ? $signed(wave_out) >>> 2 :
-                                                     $signed(wave_out) >>> 1;
+                                 (vol_sel == 3'd1) ? $signed(wave_out) >>> 6 :
+                                 (vol_sel == 3'd2) ? $signed(wave_out) >>> 5 :
+                                 (vol_sel == 3'd3) ? $signed(wave_out) >>> 4 :
+                                 (vol_sel == 3'd4) ? $signed(wave_out) >>> 3 :
+                                 (vol_sel == 3'd5) ? $signed(wave_out) >>> 2 :
+                                 (vol_sel == 3'd6) ? $signed(wave_out) >>> 1 :
+                                                     $signed(wave_out);
 
     // ── Audio: Mix & Haas Stereo ─────────────────────────────────
     // Left = direct mix, Right = 16-sample delayed (~0.34ms Haas effect)
@@ -226,7 +226,8 @@ module fireflies (
     );
 
     wire signed [15:0] audio_l = mix_acc;
-    wire signed [15:0] audio_r = $signed(haas_rd);
+    // Haas right channel at -6dB to keep it subtle
+    wire signed [15:0] audio_r = $signed(haas_rd) >>> 1;
 
     // ── I2S Shift Register ───────────────────────────────────────
     reg [15:0] i2s_shift;
