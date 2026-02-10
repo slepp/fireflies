@@ -19,8 +19,15 @@ timing: $(PROJ).asc
 prog: $(PROJ).bin
 	iceprog $<
 
+sim: sim/sb_ram40_4k.v sim/tb_fireflies.cpp fireflies.v
+	verilator --cc --exe --build -Wall -Wno-UNUSED -Wno-UNDRIVEN -Wno-DECLFILENAME -Wno-WIDTH \
+	    --public-flat-rw --top-module fireflies -o sim_fireflies \
+	    sim/sb_ram40_4k.v fireflies.v sim/tb_fireflies.cpp -MAKEFLAGS -j4
+	./obj_dir/sim_fireflies
+
 clean:
 	rm -f fireflies.json fireflies.asc fireflies.bin fireflies.rpt \
 	      musicbox.json musicbox.asc musicbox.bin musicbox.rpt
+	rm -rf obj_dir
 
-.PHONY: all timing prog clean
+.PHONY: all timing prog sim clean
