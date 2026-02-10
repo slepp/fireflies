@@ -186,26 +186,47 @@ module fireflies (
     end
 
     wire [15:0] tone_nxt = ch_tone + ch_atw;
-    // Envelope: ramp up by 3/sample (~1.8ms attack), snap down instantly
-    wire [7:0] env_gap = ch_bri - ch_env;
+    // Envelope: soft attack (~1.8ms), slow decay (decrement by 1 for long tail)
     wire [7:0] env_nxt = (ch_bri > ch_env) ?
-        ((env_gap > 8'd3) ? (ch_env + 8'd3) : ch_bri) : ch_bri;
+        ((ch_bri - ch_env > 8'd3) ? (ch_env + 8'd3) : ch_bri) :
+        ((ch_env > 8'd0) ? (ch_env - 8'd1) : 8'd0);
     
-    // Wavetable audio: use simplified volume control
-    // Instead of full multiply, use bit shifts for 8 volume levels
-    wire [2:0] vol_sel = ch_env[7:5];  // Top 3 bits for volume
+    // Wavetable audio with shift-based volume, -6dB per channel (>>>1)
+    wire [2:0] vol_sel = ch_env[7:5];
     wire signed [15:0] product = (vol_sel == 3'd0) ? 16'sd0 :
-                                 (vol_sel == 3'd1) ? $signed(wave_out) >>> 6 :
-                                 (vol_sel == 3'd2) ? $signed(wave_out) >>> 5 :
-                                 (vol_sel == 3'd3) ? $signed(wave_out) >>> 4 :
-                                 (vol_sel == 3'd4) ? $signed(wave_out) >>> 3 :
-                                 (vol_sel == 3'd5) ? $signed(wave_out) >>> 2 :
-                                 (vol_sel == 3'd6) ? $signed(wave_out) >>> 1 :
-                                                     $signed(wave_out);
+                                 (vol_sel == 3'd1) ? $signed(wave_out) >>> 7 :
+                                 (vol_sel == 3'd2) ? $signed(wave_out) >>> 6 :
+                                 (vol_sel == 3'd3) ? $signed(wave_out) >>> 5 :
+                                 (vol_sel == 3'd4) ? $signed(wave_out) >>> 4 :
+                                 (vol_sel == 3'd5) ? $signed(wave_out) >>> 3 :
+                                 (vol_sel == 3'd6) ? $signed(wave_out) >>> 2 :
+                                                     $signed(wave_out) >>> 1;
 
-    // ── Audio: Mix Accumulator ───────────────────────────────────
+    // ── Audio: Mix & Haas Stereo ─────────────────────────────────
+    // Left = direct mix, Right = 16-sample delayed (~0.34ms Haas effect)
+    // Delay line in BRAM to save ~256 LCs vs register file
     reg signed [15:0] mix_acc;
-    wire signed [15:0] audio = mix_acc <<< 4;
+    reg [3:0] haas_wr;
+    wire [15:0] haas_rd;
+
+    SB_RAM40_4K #(
+        .WRITE_MODE(0),    // 256×16
+        .READ_MODE(0)
+    ) haas_ram (
+        .RDATA(haas_rd),
+        .RADDR({4'b0, haas_wr, 3'b0}),
+        .RCLK(clk),
+        .RCLKE(1'b1),
+        .RE(1'b1),
+        .WDATA(mix_acc),
+        .WADDR({4'b0, haas_wr, 3'b0}),
+        .WCLK(clk),
+        .WCLKE(1'b1),
+        .WE(pwm == 8'd7)   // write complete mix, 1 cycle after last channel
+    );
+
+    wire signed [15:0] audio_l = mix_acc;
+    wire signed [15:0] audio_r = $signed(haas_rd);
 
     // ── I2S Shift Register ───────────────────────────────────────
     reg [15:0] i2s_shift;
@@ -274,6 +295,7 @@ module fireflies (
         i2s_shift = 0;
         i2s_din   = 0;
         mix_acc   = 0;
+        haas_wr   = 0;
         tx_sr     = 10'h3FF;   // UART idle high
         tx_bits   = 0;
         tx_div    = 0;
@@ -340,13 +362,23 @@ module fireflies (
         if (flash_rise[3]) tone[3] <= 16'd0;
         if (flash_rise[4]) tone[4] <= 16'd0;
 
-        // ── I2S: serialize 16-bit audio, MSB first ───────────────
-        // Data updates mid-SCLK-low, giving ~166 ns setup before rising edge
+        // ── Haas delay: BRAM write at pwm=7, pointer advance ────────
+        if (pwm == 8'd7)
+            haas_wr <= haas_wr + 1'd1;
+
+        // ── I2S: stereo — Left=direct, Right=Haas delayed ───────
+        // LRCLK=pwm[7]: low=Left, high=Right
         if (pwm[1:0] == 2'b00) begin
             if (pwm[6:2] == 5'd0) begin
-                // Load new sample (same for L+R → mono)
-                i2s_din   <= audio[15];
-                i2s_shift <= {audio[14:0], 1'b0};
+                if (!pwm[7]) begin
+                    // Left channel: direct mix
+                    i2s_din   <= audio_l[15];
+                    i2s_shift <= {audio_l[14:0], 1'b0};
+                end else begin
+                    // Right channel: Haas-delayed
+                    i2s_din   <= audio_r[15];
+                    i2s_shift <= {audio_r[14:0], 1'b0};
+                end
             end else if (pwm[6:2] <= 5'd15) begin
                 i2s_din   <= i2s_shift[15];
                 i2s_shift <= {i2s_shift[14:0], 1'b0};
