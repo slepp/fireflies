@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Firefly Synchronization</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #000; overflow: hidden; font-family: system-ui, sans-serif; }
+canvas { display: block; width: 100vw; height: 100vh; }
+#overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; background: rgba(0,0,0,0.85);
+    color: #ffd080; cursor: pointer; z-index: 10; transition: opacity 0.5s;
+}
+#overlay.hidden { opacity: 0; pointer-events: none; }
+#overlay h1 { font-size: 2.5rem; margin-bottom: 0.5rem; }
+#overlay p { font-size: 1.1rem; color: #aa8855; }
+#hud {
+    position: fixed; top: 12px; left: 16px; color: #aa8855;
+    font-size: 13px; font-family: monospace; pointer-events: none; z-index: 5;
+    text-shadow: 0 0 4px #000;
+}
+#hud .sync { color: #6f6; font-weight: bold; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay">
+    <h1>🔥 Fireflies</h1>
+    <p>Click to start — Mirollo-Strogatz synchronization with sound</p>
+</div>
+<div id="hud"></div>
+
+<!-- ── Vertex Shader (instanced glow quads) ──────────────── -->
+<script id="vs" type="x-shader/x-vertex">#version 300 es
+in vec2 a_quad;   // unit quad corners [-1,1]
+in vec4 a_fly;    // per-instance: x, y, brightness, isVoice
+
+uniform vec2 u_resolution;
+
+out vec2 v_off;
+out float v_bri;
+out float v_voice;
+
+void main() {
+    float aspect = u_resolution.x / u_resolution.y;
+    v_bri   = a_fly.z;
+    v_voice = a_fly.w;
+    v_off   = a_quad;
+
+    float radius = 0.06 + v_bri * 0.12;
+    vec2 pos = a_fly.xy * 2.0 - 1.0;
+    vec2 off = a_quad * radius;
+    off.x /= aspect;
+
+    gl_Position = vec4(pos + off, 0.0, 1.0);
+}
+</script>
+
+<!-- ── Fragment Shader (single firefly glow) ─────────────── -->
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+
+in vec2 v_off;
+in float v_bri;
+in float v_voice;
+out vec4 fragColor;
+
+void main() {
+    float d = length(v_off);
+    if (d > 1.0) discard;
+
+    float glow = v_bri * exp(-d * 3.0);
+    float core = v_bri * v_bri * max(0.0, 1.0 - d * 6.0);
+    float intensity = glow + core;
+
+    vec3 warmth = mix(
+        vec3(1.0, 0.55, 0.12),
+        vec3(1.0, 0.85, 0.3),
+        v_voice * 0.6
+    );
+    fragColor = vec4(warmth * intensity, 1.0);
+}
+</script>
+
+<script type="module">
+// ═══════════════════════════════════════════════════════════════
+//  Constants
+// ═══════════════════════════════════════════════════════════════
+const NUM_FLIES     = 150;
+const NUM_VOICES    = 10;
+const FLASH_START   = 0.875;
+const VULN_START    = 0.5;
+const DISRUPTION_S  = 45.0;
+const DT            = 1 / 60;
+
+const COUP = [0.031, 0.016, 0.008, 0.004];
+
+const NOTE_FREQS = [
+    220.00, 261.63, 293.66, 329.63, 392.00,
+    440.00, 523.25, 587.33, 659.25, 783.99,
+];
+
+// ═══════════════════════════════════════════════════════════════
+//  Firefly State
+// ═══════════════════════════════════════════════════════════════
+const phases     = new Float32Array(NUM_FLIES);
+const freqs      = new Float32Array(NUM_FLIES);
+const posX       = new Float32Array(NUM_FLIES);
+const posY       = new Float32Array(NUM_FLIES);
+const brightness = new Float32Array(NUM_FLIES);
+const wasFlash   = new Uint8Array(NUM_FLIES);
+const voiceFlag  = new Uint8Array(NUM_FLIES);
+
+let simTime = 0, synced = false;
+
+function initFlies() {
+    for (let i = 0; i < NUM_FLIES; i++) {
+        phases[i] = Math.random();
+        freqs[i]  = 0.62 + Math.random() * 0.06;
+        posX[i]   = 0.05 + Math.random() * 0.9;
+        posY[i]   = 0.05 + Math.random() * 0.9;
+    }
+    const step = Math.floor(NUM_FLIES / NUM_VOICES);
+    for (let v = 0; v < NUM_VOICES; v++) voiceFlag[v * step] = 1;
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  Simulation
+// ═══════════════════════════════════════════════════════════════
+function simStep(dt) {
+    simTime += dt;
+
+    const quarter = ((simTime % DISRUPTION_S) / DISRUPTION_S * 4) | 0;
+    const coupStr = COUP[Math.min(quarter, 3)];
+
+    // Disruption
+    if (Math.floor(simTime / DISRUPTION_S) !==
+        Math.floor((simTime - dt) / DISRUPTION_S) && simTime > 1) {
+        for (let i = 0; i < NUM_FLIES; i++) phases[i] = Math.random();
+        synced = false;
+        return;
+    }
+
+    // Detect flash rising edges
+    let flashCount = 0;
+    const flashRise = new Uint8Array(NUM_FLIES);
+    for (let i = 0; i < NUM_FLIES; i++) {
+        const inFlash = phases[i] >= FLASH_START;
+        if (inFlash && !wasFlash[i]) { flashRise[i] = 1; flashCount++; }
+        wasFlash[i] = inFlash ? 1 : 0;
+    }
+
+    // Advance + couple
+    for (let i = 0; i < NUM_FLIES; i++) {
+        if (phases[i] >= VULN_START && phases[i] < FLASH_START && flashCount > 0)
+            phases[i] += (flashCount - flashRise[i]) * coupStr;
+
+        phases[i] += freqs[i] * dt;
+        if (phases[i] >= 1) phases[i] -= 1;
+
+        brightness[i] = phases[i] >= FLASH_START
+            ? 1.0 - (phases[i] - FLASH_START) / (1.0 - FLASH_START)
+            : 0;
+    }
+
+    // Sync detection (wraparound-safe spread)
+    const sorted = Float32Array.from(phases).sort();
+    let maxGap = 0;
+    for (let i = 0; i < NUM_FLIES; i++) {
+        const gap = ((sorted[(i + 1) % NUM_FLIES] - sorted[i]) + 1) % 1;
+        if (gap > maxGap) maxGap = gap;
+    }
+    synced = (1 - maxGap) < 0.05;
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  Web Audio
+// ═══════════════════════════════════════════════════════════════
+let audioCtx, voiceOscs = [], masterGain;
+
+function initAudio() {
+    audioCtx = new AudioContext();
+    masterGain = audioCtx.createGain();
+    masterGain.gain.value = 0.25;
+    masterGain.connect(audioCtx.destination);
+
+    let vi = 0;
+    for (let i = 0; i < NUM_FLIES; i++) {
+        if (!voiceFlag[i]) continue;
+        const osc  = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        const pan  = audioCtx.createStereoPanner();
+        osc.type = 'sine';
+        osc.frequency.value = NOTE_FREQS[vi % NOTE_FREQS.length];
+        gain.gain.value = 0;
+        pan.pan.value = (posX[i] - 0.5) * 1.6;
+        osc.connect(gain).connect(pan).connect(masterGain);
+        osc.start();
+        voiceOscs.push({ gain, idx: i });
+        vi++;
+    }
+}
+
+function updateAudio() {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    for (const v of voiceOscs) {
+        const b = brightness[v.idx];
+        v.gain.gain.setTargetAtTime(b * b * 0.5, t, b > 0 ? 0.01 : 0.08);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  WebGL (instanced glow quads + additive blending)
+// ═══════════════════════════════════════════════════════════════
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
+if (!gl) { document.body.innerHTML = '<h1 style="color:red;padding:2rem">WebGL2 required</h1>'; throw ''; }
+
+function mkShader(src, type) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+    return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, mkShader(document.getElementById('vs').textContent, gl.VERTEX_SHADER));
+gl.attachShader(prog, mkShader(document.getElementById('fs').textContent, gl.FRAGMENT_SHADER));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+// VAO
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+
+// Quad vertices (shared by all instances)
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const aQuad = gl.getAttribLocation(prog, 'a_quad');
+gl.enableVertexAttribArray(aQuad);
+gl.vertexAttribPointer(aQuad, 2, gl.FLOAT, false, 0, 0);
+
+// Instance data buffer
+const flyBuf = gl.createBuffer();
+const flyData = new Float32Array(NUM_FLIES * 4);
+gl.bindBuffer(gl.ARRAY_BUFFER, flyBuf);
+gl.bufferData(gl.ARRAY_BUFFER, flyData.byteLength, gl.DYNAMIC_DRAW);
+const aFly = gl.getAttribLocation(prog, 'a_fly');
+gl.enableVertexAttribArray(aFly);
+gl.vertexAttribPointer(aFly, 4, gl.FLOAT, false, 0, 0);
+gl.vertexAttribDivisor(aFly, 1);
+
+gl.bindVertexArray(null);
+
+const uRes = gl.getUniformLocation(prog, 'u_resolution');
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.ONE, gl.ONE);
+
+function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width  = window.innerWidth * dpr;
+    canvas.height = window.innerHeight * dpr;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener('resize', resize);
+resize();
+
+function render() {
+    let n = 0;
+    for (let i = 0; i < NUM_FLIES; i++) {
+        if (brightness[i] < 0.001) continue;
+        flyData[n++] = posX[i];
+        flyData[n++] = posY[i];
+        flyData[n++] = brightness[i];
+        flyData[n++] = voiceFlag[i];
+    }
+    const count = n / 4;
+
+    gl.clearColor(0.005, 0.008, 0.015, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (count === 0) return;
+
+    gl.bindVertexArray(vao);
+    gl.uniform2f(uRes, canvas.width, canvas.height);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, flyBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, flyData.subarray(0, n));
+
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    gl.bindVertexArray(null);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  HUD
+// ═══════════════════════════════════════════════════════════════
+const hud = document.getElementById('hud');
+function updateHUD() {
+    const q = ((simTime % DISRUPTION_S) / DISRUPTION_S * 4) | 0;
+    const names = ['strong', 'medium', 'weak', 'chaotic'];
+    const secs = Math.floor(DISRUPTION_S - (simTime % DISRUPTION_S));
+    const sl = synced
+        ? '<span class="sync">● synced</span>'
+        : '○ converging';
+    hud.innerHTML = `${NUM_FLIES} fireflies · ${names[Math.min(q,3)]} coupling · disrupt ${secs}s · ${sl}`;
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  Main Loop
+// ═══════════════════════════════════════════════════════════════
+let running = false;
+function frame() {
+    if (!running) return;
+    requestAnimationFrame(frame);
+    for (let s = 0; s < 3; s++) simStep(DT / 3);
+    updateAudio();
+    render();
+    updateHUD();
+}
+
+document.getElementById('overlay').addEventListener('click', () => {
+    if (running) return;
+    initFlies();
+    initAudio();
+    running = true;
+    document.getElementById('overlay').classList.add('hidden');
+    frame();
+});
+</script>
+</body>
+</html>
