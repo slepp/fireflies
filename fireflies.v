@@ -134,13 +134,7 @@ module fireflies (
     reg  [7:0] bright [0:4];
 
     wire [7:0] fly_pos = pha_cur[28:21];
-    wire [7:0] fly_bri_val = (fly_pos[7:5] == 3'd0) ? 8'd255 :
-                              (fly_pos[7:5] == 3'd1) ? 8'd127 :
-                              (fly_pos[7:5] == 3'd2) ? 8'd63  :
-                              (fly_pos[7:5] == 3'd3) ? 8'd31  :
-                              (fly_pos[7:5] == 3'd4) ? 8'd15  :
-                              (fly_pos[7:5] == 3'd5) ? 8'd7   :
-                              (fly_pos[7:5] == 3'd6) ? 8'd3   : 8'd1;
+    wire [7:0] fly_bri_val = 8'd255 >> fly_pos[7:5];
     wire [7:0] fly_bri = fly_in_flash ? fly_bri_val : 8'd0;
 
     assign led[0] = (bright[0] > pwm);
@@ -258,7 +252,7 @@ module fireflies (
                                                       $signed(wave_out);
 
     // ── Audio: Mix & Haas Stereo ─────────────────────────────────
-    reg signed [15:0] mix_acc;
+    reg signed [15:0] mix_l, mix_r;
     reg [5:0] haas_wr;
     reg [5:0] haas_offset;
     wire [15:0] haas_rd;
@@ -272,15 +266,15 @@ module fireflies (
         .RCLK(clk),
         .RCLKE(1'b1),
         .RE(1'b1),
-        .WDATA(mix_acc),
+        .WDATA(mix_r),
         .WADDR({2'b0, haas_wr, 3'b0}),
         .WCLK(clk),
         .WCLKE(1'b1),
         .WE(pwm == 8'd7)
     );
 
-    wire signed [15:0] audio_l = mix_acc;
-    wire signed [15:0] audio_r = $signed(haas_rd);
+    wire signed [15:0] audio_l = $signed(mix_l) <<< 1;
+    wire signed [15:0] audio_r = $signed(haas_rd) <<< 1;
 
     // ── I2S Shift Register ───────────────────────────────────────
     reg [15:0] i2s_shift;
@@ -343,7 +337,8 @@ module fireflies (
         synced    = 0;
         i2s_shift = 0;
         i2s_din   = 0;
-        mix_acc   = 0;
+        mix_l     = 0;
+        mix_r     = 0;
         haas_wr   = 0;
         haas_offset = 6'd17;
         tx_sr     = 10'h3FF;
@@ -408,16 +403,21 @@ module fireflies (
         // ── Audio: serialized tone processing (1 ch/clk, pwm 1-5) ───
         if (pwm[7:3] == 5'd0) begin
             case (pwm[2:0])
-                3'd1: begin tone[0]<=tone_nxt; mix_acc<=product;
-                    if (ch_bri > ch_env || &timer[11:8]) env[0]<=env_nxt; end
-                3'd2: begin tone[1]<=tone_nxt; mix_acc<=mix_acc+product;
-                    if (ch_bri > ch_env || &timer[11:8]) env[1]<=env_nxt; end
-                3'd3: begin tone[2]<=tone_nxt; mix_acc<=mix_acc+product;
-                    if (ch_bri > ch_env || &timer[11:8]) env[2]<=env_nxt; end
-                3'd4: begin tone[3]<=tone_nxt; mix_acc<=mix_acc+product;
-                    if (ch_bri > ch_env || &timer[11:8]) env[3]<=env_nxt; end
-                3'd5: begin tone[4]<=tone_nxt; mix_acc<=mix_acc+product;
-                    if (ch_bri > ch_env || &timer[11:8]) env[4]<=env_nxt; end
+                3'd1: begin tone[0]<=tone_nxt;
+                    mix_l<=product; mix_r<=product>>>2;  // far left
+                    if (ch_bri > ch_env || &timer[13:8]) env[0]<=env_nxt; end
+                3'd2: begin tone[1]<=tone_nxt;
+                    mix_l<=mix_l+product; mix_r<=mix_r+(product>>>1);  // left
+                    if (ch_bri > ch_env || &timer[13:8]) env[1]<=env_nxt; end
+                3'd3: begin tone[2]<=tone_nxt;
+                    mix_l<=mix_l+product; mix_r<=mix_r+product;  // center
+                    if (ch_bri > ch_env || &timer[13:8]) env[2]<=env_nxt; end
+                3'd4: begin tone[3]<=tone_nxt;
+                    mix_l<=mix_l+(product>>>1); mix_r<=mix_r+product;  // right
+                    if (ch_bri > ch_env || &timer[13:8]) env[3]<=env_nxt; end
+                3'd5: begin tone[4]<=tone_nxt;
+                    mix_l<=mix_l+(product>>>2); mix_r<=mix_r+product;  // far right
+                    if (ch_bri > ch_env || &timer[13:8]) env[4]<=env_nxt; end
                 default: ;
             endcase
         end
