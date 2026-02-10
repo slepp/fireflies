@@ -106,8 +106,17 @@ module fireflies (
     wire fly_vuln = pha_cur[31] & ~fly_in_flash;
 
     reg [28:0] timer;
-    wire [31:0] coup_val = fly_vuln ?
-        (timer[28] ? {4'b0, coup_cnt, 25'b0} : {2'b0, coup_cnt, 27'b0}) : 32'd0;
+    // Coupling sweep: 4 strengths cycling every ~11s each (full cycle ~45s)
+    reg [31:0] coup_val;
+    always @(*) begin
+        if (!fly_vuln) coup_val = 32'd0;
+        else case (timer[28:27])
+            2'd0: coup_val = {2'b0, coup_cnt, 27'b0};  // 3.1% — strong sync
+            2'd1: coup_val = {3'b0, coup_cnt, 26'b0};  // 1.6%
+            2'd2: coup_val = {4'b0, coup_cnt, 25'b0};  // 0.8%
+            default: coup_val = {5'b0, coup_cnt, 24'b0}; // 0.4% — near-chaotic
+        endcase
+    end
 
     reg [31:0] tw_cur;
     always @(*) case (fly_proc)
