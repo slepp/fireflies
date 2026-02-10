@@ -7,8 +7,9 @@
 // an LFSR scrambles the phases so the sync process replays.
 //
 // Audio: each firefly produces a tone (A minor pentatonic) that pulses
-// with its flash. Sine wavetable is softened by shift-based envelope and
-// output over I2S to a Pmod I2S2 DAC on the PMOD header.
+// with its flash. When synchronized, a Rule 30 cellular automaton picks
+// notes from a C major pentatonic scale — the sync event becomes a
+// generative melody. Sine wavetable output over I2S to Pmod I2S2 DAC.
 
 module fireflies (
     input  wire clk,        // 12 MHz
@@ -152,12 +153,6 @@ module fireflies (
     localparam [15:0] ATW3 = 16'd922;
     localparam [15:0] ATW4 = 16'd1096;
 
-    localparam [15:0] ATW0_SYNC = 16'd308;
-    localparam [15:0] ATW1_SYNC = 16'd731;
-    localparam [15:0] ATW2_SYNC = 16'd922;
-    localparam [15:0] ATW3_SYNC = 16'd1096;
-    localparam [15:0] ATW4_SYNC = 16'd1230;
-
     // ── Audio: BRAM Sine Wavetable ──────────────────────────────
     reg [7:0] wave_addr;
     wire [15:0] wave_out;
@@ -194,6 +189,42 @@ module fireflies (
         .WE(1'b0)
     );
 
+    // ── Scale BRAM ── C major pentatonic across 4 octaves ────────
+    // Address = {octave[1:0], note[2:0]}, notes 0-4 valid, 5-7 = rest (ATW=0)
+    reg  [4:0] scale_addr;
+    wire [15:0] scale_out;
+
+    SB_RAM40_4K #(
+        .WRITE_MODE(0), .READ_MODE(0),
+        .INIT_0(256'h00000000000002670224_01CD019B016E0000000000000134011200E600CD00B7),
+        .INIT_1(256'h0000000000000_99E0891073306_6B05B700000000000004CF044803_9A033502DB)
+    ) scale_table (
+        .RDATA(scale_out),
+        .RADDR({6'b0, scale_addr}),
+        .RCLK(clk), .RCLKE(1'b1), .RE(1'b1),
+        .WDATA(16'b0), .WADDR(11'b0),
+        .WCLK(clk), .WCLKE(1'b0), .WE(1'b0)
+    );
+
+    // ── Cellular Automaton (Rule 30, 16 cells, wrap-around) ──────
+    // Evolves once per sync flash — drives melody note selection.
+    // Rule 30 produces complex, aperiodic patterns from simple initial state.
+    localparam [7:0] CA_RULE = 8'd30;
+    reg [15:0] ca_state;
+    wire [15:0] ca_next;
+    generate
+        for (gi = 0; gi < 16; gi = gi + 1) begin : ca_gen
+            wire [2:0] nbr = {ca_state[(gi+1)%16], ca_state[gi], ca_state[(gi+15)%16]};
+            assign ca_next[gi] = CA_RULE[nbr];
+        end
+    endgenerate
+
+    // ── Melody: dynamic ATW loaded from scale BRAM when synced ───
+    // On each sync flash, 5 notes are loaded over 6 clocks using CA bits
+    // for note selection and fixed octave per voice (bass→sparkle).
+    reg [15:0] melody_atw [0:4];
+    reg [2:0]  mel_load;  // 0=idle, 1=addr voice 0, 2-6=capture+addr
+
     // ── Audio: Sync Detection & State ────────────────────────────
     wire all_flash = &in_flash;
     reg synced;
@@ -210,23 +241,23 @@ module fireflies (
         case (pwm[2:0])
             3'd1:    begin
                 ch_tone = tone[0]; ch_bri = bright[0]; ch_env = env[0];
-                ch_atw = synced ? ATW0_SYNC : ATW0;
+                ch_atw = synced ? melody_atw[0] : ATW0;
             end
             3'd2:    begin
                 ch_tone = tone[1]; ch_bri = bright[1]; ch_env = env[1];
-                ch_atw = synced ? ATW1_SYNC : ATW1;
+                ch_atw = synced ? melody_atw[1] : ATW1;
             end
             3'd3:    begin
                 ch_tone = tone[2]; ch_bri = bright[2]; ch_env = env[2];
-                ch_atw = synced ? ATW2_SYNC : ATW2;
+                ch_atw = synced ? melody_atw[2] : ATW2;
             end
             3'd4:    begin
                 ch_tone = tone[3]; ch_bri = bright[3]; ch_env = env[3];
-                ch_atw = synced ? ATW3_SYNC : ATW3;
+                ch_atw = synced ? melody_atw[3] : ATW3;
             end
             default: begin
                 ch_tone = tone[4]; ch_bri = bright[4]; ch_env = env[4];
-                ch_atw = synced ? ATW4_SYNC : ATW4;
+                ch_atw = synced ? melody_atw[4] : ATW4;
             end
         endcase
     end
@@ -323,12 +354,16 @@ module fireflies (
             bright[ii] = 0;
             tone[ii]   = 0;
             env[ii]    = 0;
+            melody_atw[ii] = 0;
         end
         disrupt_cnt = 0;
         pwm       = 8'd0;
         timer     = 29'd1;
         lfsr      = 16'hACE1;
         wave_addr = 0;
+        scale_addr = 0;
+        ca_state  = 16'h0001;  // Single cell — classic Rule 30 seed
+        mel_load  = 0;
         synced    = 0;
         i2s_shift = 0;
         i2s_din   = 0;
@@ -384,6 +419,25 @@ module fireflies (
             synced <= 1'b0;
         else if (all_flash)
             synced <= 1'b1;
+
+        // ── Melody: load 5 notes from scale BRAM on sync flash ──
+        // CA bits select note (0-4 sound, 5-7 rest), fixed octave per voice.
+        // Pipeline: mel_load 1=set addr, 2-6=capture prev + set next addr.
+        if (synced && |flash_rise && mel_load == 3'd0)
+            mel_load <= 3'd1;
+
+        if (mel_load != 3'd0) begin
+            mel_load <= (mel_load == 3'd6) ? 3'd0 : mel_load + 3'd1;
+            case (mel_load)
+                3'd1: scale_addr <= {2'd0, ca_state[2:0]};   // voice 0: octave 3
+                3'd2: begin melody_atw[0] <= scale_out; scale_addr <= {2'd1, ca_state[5:3]}; end
+                3'd3: begin melody_atw[1] <= scale_out; scale_addr <= {2'd2, ca_state[8:6]}; end
+                3'd4: begin melody_atw[2] <= scale_out; scale_addr <= {2'd2, ca_state[11:9]}; end
+                3'd5: begin melody_atw[3] <= scale_out; scale_addr <= {2'd3, ca_state[14:12]}; end
+                3'd6: begin melody_atw[4] <= scale_out; ca_state <= ca_next; end  // evolve CA
+                default: ;
+            endcase
+        end
 
         // ── Wavetable address setup (one cycle ahead of processing) ──
         case (pwm[2:0])
