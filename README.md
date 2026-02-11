@@ -1,6 +1,6 @@
 # Firefly Synchronization on iCEstick
 
-A hardware simulation of [firefly synchronization](https://en.wikipedia.org/wiki/Mirollo%E2%80%93Strogatz_model) running on a Lattice iCE40HX1K FPGA (iCEstick evaluation board). Five coupled phase oscillators naturally synchronize their flashing through pulse-coupled interactions — just like real fireflies.
+A hardware simulation of [firefly synchronization](https://en.wikipedia.org/wiki/Firefly_synchronization) running on a Lattice iCE40HX1K FPGA (iCEstick evaluation board). Five pulse-coupled phase oscillators naturally synchronize their flashing — just like real fireflies.
 
 ## What It Does
 
@@ -81,7 +81,14 @@ python monitor.py
 
 ### Synchronization Model
 
-Each firefly is a 32-bit DDS phase accumulator with a slightly different tuning word (235–243). The "flash zone" occupies the top 1/8 of the phase space. When a firefly enters its flash zone, it advances the phase of every other firefly that is in the upper half of its cycle (but not already flashing) by 2^27 — about 3.1% of a full cycle. This phase-gated coupling creates asymmetric interactions that drive convergence: fireflies near their flash point get pulled forward more effectively than those that just flashed.
+The design is inspired by [Mirollo & Strogatz (1990)](https://en.wikipedia.org/wiki/Mirollo%E2%80%93Strogatz_model), which proves that pulse-coupled integrate-and-fire oscillators synchronize when the rise-to-threshold function is concave down. This implementation departs from the formal M-S model in a few ways:
+
+- **Linear phase accumulator.** Each firefly is a 32-bit DDS counter with a slightly different tuning word (235–243). There is no concave function mapping phase to state — the phase *is* the state. M-S notes that linear dynamics alone would not synchronize.
+- **Phase-gated coupling** replaces concavity as the convergence mechanism. Kicks are delivered only to oscillators in the upper half of their cycle that are not already flashing (`vulnerable = upper_half & ~in_flash`). Oscillators near their flash point receive kicks; those that just flashed do not. This asymmetric window drives convergence in a similar spirit to how M-S's concavity makes near-threshold oscillators more responsive.
+- **Non-identical frequencies.** The five tuning words span ~3.3% (1175–1215), whereas M-S assumes identical oscillators.
+- **Refractory flash zone.** The top 1/8 of the phase space is a "flash zone" where an oscillator is visibly flashing and ignores incoming kicks — analogous to the biological refractory period described by Buck, which M-S cites but excludes from the formal model.
+
+The coupling strength cycles through four levels every ~11 s (strong → medium → weak → near-chaotic), and a kick's magnitude scales with the number of simultaneously flashing neighbors — up to 2^27 (~3.1% of a full cycle) per neighbor at the strongest setting.
 
 ### Audio
 
