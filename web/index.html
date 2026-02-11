@@ -185,17 +185,18 @@ void main() {
 //  Constants
 // ═══════════════════════════════════════════════════════════════
 const NUM_FLIES     = 150;
-const NUM_VOICES    = 10;
-const FLASH_START   = 0.625;      // flash occupies 37.5% of cycle (~3x longer)
-const VULN_START    = 0.35;       // vulnerable earlier to match longer flash
+const FLASH_START   = 0.625;
+const VULN_START    = 0.35;
 const DISRUPTION_S  = 45.0;
 const DT            = 1 / 60;
 
-const COUP = [0.0025, 0.0012, 0.0006, 0.0003];  // scaled for 150 flies
+const COUP = [0.0025, 0.0012, 0.0006, 0.0003];
 
+// Extended scale: A minor pentatonic across 3 octaves
 const NOTE_FREQS = [
-    220.00, 261.63, 293.66, 329.63, 392.00,
-    440.00, 523.25, 587.33, 659.25, 783.99,
+    220.00, 261.63, 293.66, 329.63, 392.00,   // A3 C4 D4 E4 G4
+    440.00, 523.25, 587.33, 659.25, 783.99,   // A4 C5 D5 E5 G5
+    880.00, 1046.5, 1174.7, 1318.5, 1568.0,   // A5 C6 D6 E6 G6
 ];
 
 // ═══════════════════════════════════════════════════════════════
@@ -209,9 +210,9 @@ const velX       = new Float32Array(NUM_FLIES);
 const velY       = new Float32Array(NUM_FLIES);
 const brightness = new Float32Array(NUM_FLIES);
 const wasFlash   = new Uint8Array(NUM_FLIES);
-const voiceFlag  = new Uint8Array(NUM_FLIES);
-const depth      = new Float32Array(NUM_FLIES);  // 0=far, 1=near
-const hue        = new Float32Array(NUM_FLIES);  // bioluminescent color
+const depth      = new Float32Array(NUM_FLIES);
+const hue        = new Float32Array(NUM_FLIES);
+const flyNote    = new Uint8Array(NUM_FLIES);  // index into NOTE_FREQS
 
 let simTime = 0, synced = false;
 
@@ -239,14 +240,16 @@ function initFlies() {
             hue[i] = 0.28 + Math.random() * 0.27;
         }
 
-        // Speed scales with depth — near flies move faster, far flies crawl
+        // Note assignment: depth maps to octave (far=high, near=low)
+        // 5 notes per octave × 3 octaves = 15 notes
+        const octave = depth[i] < 0.33 ? 0 : depth[i] < 0.66 ? 1 : 2;
+        flyNote[i] = octave * 5 + Math.floor(Math.random() * 5);
+
         const speed = (0.004 + Math.random() * 0.012) * (0.15 + depth[i] * 0.85);
         const angle = Math.random() * Math.PI * 2;
         velX[i] = Math.cos(angle) * speed;
         velY[i] = Math.sin(angle) * speed * 0.4;
     }
-    const step = Math.floor(NUM_FLIES / NUM_VOICES);
-    for (let v = 0; v < NUM_VOICES; v++) voiceFlag[v * step] = 1;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -338,51 +341,76 @@ function simStep(dt) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  Web Audio
+//  Web Audio (voice pool — allocates on flash, recycles on silence)
 // ═══════════════════════════════════════════════════════════════
-let audioCtx, voiceOscs = [], masterGain;
+let audioCtx, masterGain;
+const POOL_SIZE = 24;
+const pool = [];         // {osc, gain, pan, flyIdx} — reusable voices
+const flyVoice = new Int8Array(NUM_FLIES).fill(-1);  // pool index or -1
 
 function initAudio() {
     audioCtx = new AudioContext();
     masterGain = audioCtx.createGain();
-    masterGain.gain.value = 0.25;
+    masterGain.gain.value = 0.15;
     masterGain.connect(audioCtx.destination);
 
-    let vi = 0;
-    for (let i = 0; i < NUM_FLIES; i++) {
-        if (!voiceFlag[i]) continue;
+    for (let i = 0; i < POOL_SIZE; i++) {
         const osc  = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
         const pan  = audioCtx.createStereoPanner();
         osc.type = 'sine';
-        osc.frequency.value = NOTE_FREQS[vi % NOTE_FREQS.length];
+        osc.frequency.value = 440;
         gain.gain.value = 0;
-        pan.pan.value = (posX[i] - 0.5) * 1.6;
+        pan.pan.value = 0;
         osc.connect(gain).connect(pan).connect(masterGain);
         osc.start();
-        voiceOscs.push({ gain, idx: i });
-        vi++;
+        pool.push({ osc, gain, pan, flyIdx: -1 });
     }
 }
 
 function updateAudio() {
     if (!audioCtx) return;
     const t = audioCtx.currentTime;
-    for (const v of voiceOscs) {
-        // Audio envelope: only sounds during early flash (attack + early decay)
-        const p = phases[v.idx];
-        let vol = 0;
-        if (p >= FLASH_START && p < 0.78) {
-            // Attack peak at 0.70, quick fade by 0.78
-            if (p < 0.70) {
-                const a = (p - FLASH_START) / (0.70 - FLASH_START);
-                vol = a * a * 0.5;
-            } else {
-                const d = (p - 0.70) / (0.78 - 0.70);
-                vol = 0.5 * (1.0 - d);
+
+    for (let i = 0; i < NUM_FLIES; i++) {
+        const p = phases[i];
+        const inSound = p >= FLASH_START && p < 0.78;
+
+        if (inSound && flyVoice[i] < 0) {
+            // Allocate a free voice
+            const free = pool.findIndex(v => v.flyIdx < 0);
+            if (free >= 0) {
+                const v = pool[free];
+                v.flyIdx = i;
+                flyVoice[i] = free;
+                v.osc.frequency.setValueAtTime(NOTE_FREQS[flyNote[i]], t);
+                v.pan.pan.setValueAtTime(Math.max(-1, Math.min(1, (posX[i] - 0.5) * 1.8)), t);
             }
         }
-        v.gain.gain.setTargetAtTime(vol, t, vol > 0.01 ? 0.008 : 0.03);
+
+        if (flyVoice[i] >= 0) {
+            const v = pool[flyVoice[i]];
+            let vol = 0;
+            if (p >= FLASH_START && p < 0.78) {
+                if (p < 0.70) {
+                    const a = (p - FLASH_START) / (0.70 - FLASH_START);
+                    vol = a * a * 0.4;
+                } else {
+                    const d = (p - 0.70) / (0.78 - 0.70);
+                    vol = 0.4 * (1.0 - d);
+                }
+                // Far flies are quieter
+                vol *= 0.2 + depth[i] * 0.8;
+            }
+            v.gain.gain.setTargetAtTime(vol, t, vol > 0.01 ? 0.008 : 0.02);
+
+            // Release voice when sound is done
+            if (!inSound) {
+                v.gain.gain.setTargetAtTime(0, t, 0.02);
+                v.flyIdx = -1;
+                flyVoice[i] = -1;
+            }
+        }
     }
 }
 
@@ -470,7 +498,7 @@ function render() {
         flyData[o + 2] = brightness[i];
         flyData[o + 3] = depth[i];
         flyData[o + 4] = hue[i];
-        flyData[o + 5] = voiceFlag[i];
+        flyData[o + 5] = 0;  // unused slot
     }
 
     // Pass 1: background scene (no blending)
