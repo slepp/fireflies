@@ -35,21 +35,26 @@ canvas { display: block; width: 100vw; height: 100vh; }
 <!-- ── Vertex Shader (instanced glow quads) ──────────────── -->
 <script id="vs" type="x-shader/x-vertex">#version 300 es
 in vec2 a_quad;   // unit quad corners [-1,1]
-in vec4 a_fly;    // per-instance: x, y, brightness, isVoice
+in vec4 a_fly;    // per-instance: x, y, brightness, depth (0=far, 1=near)
+in vec2 a_props;  // per-instance: hue [0-1], voice flag
 
 uniform vec2 u_resolution;
 
 out vec2 v_off;
 out float v_bri;
-out float v_voice;
+out float v_depth;
+out float v_hue;
 
 void main() {
     float aspect = u_resolution.x / u_resolution.y;
     v_bri   = a_fly.z;
-    v_voice = a_fly.w;
+    v_depth = a_fly.w;
+    v_hue   = a_props.x;
     v_off   = a_quad;
 
-    float radius = 0.03 + v_bri * 0.14;  // small when dim, big when bright
+    // Depth affects size: far flies are smaller
+    float depthScale = 0.4 + v_depth * 0.6;
+    float radius = (0.02 + v_bri * 0.12) * depthScale;
     vec2 pos = a_fly.xy * 2.0 - 1.0;
     vec2 off = a_quad * radius;
     off.x /= aspect;
@@ -64,8 +69,16 @@ precision highp float;
 
 in vec2 v_off;
 in float v_bri;
-in float v_voice;
+in float v_depth;
+in float v_hue;
 out vec4 fragColor;
+
+// HSV to RGB
+vec3 hsv2rgb(float h, float s, float v) {
+    vec3 c = vec3(h * 6.0, s, v);
+    vec3 rgb = clamp(abs(mod(c.x + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    return v * mix(vec3(1.0), rgb, s);
+}
 
 void main() {
     float d = length(v_off);
@@ -73,14 +86,15 @@ void main() {
 
     float glow = v_bri * exp(-d * 3.0);
     float core = v_bri * v_bri * max(0.0, 1.0 - d * 6.0);
-    float intensity = (glow + core) * 0.45;  // cap peak brightness
+    // Far flies are dimmer
+    float depthDim = 0.3 + v_depth * 0.7;
+    float intensity = (glow + core) * 0.45 * depthDim;
 
-    vec3 warmth = mix(
-        vec3(1.0, 0.55, 0.12),
-        vec3(1.0, 0.85, 0.3),
-        v_voice * 0.6
-    );
-    fragColor = vec4(warmth * intensity, 1.0);
+    // Bioluminescent color from hue — saturated when bright, muted when dim
+    float sat = 0.4 + v_bri * 0.4;
+    vec3 col = hsv2rgb(v_hue, sat, 1.0);
+
+    fragColor = vec4(col * intensity, 1.0);
 }
 </script>
 
@@ -109,23 +123,37 @@ const phases     = new Float32Array(NUM_FLIES);
 const freqs      = new Float32Array(NUM_FLIES);
 const posX       = new Float32Array(NUM_FLIES);
 const posY       = new Float32Array(NUM_FLIES);
-const velX       = new Float32Array(NUM_FLIES);  // drift velocity
+const velX       = new Float32Array(NUM_FLIES);
 const velY       = new Float32Array(NUM_FLIES);
 const brightness = new Float32Array(NUM_FLIES);
 const wasFlash   = new Uint8Array(NUM_FLIES);
 const voiceFlag  = new Uint8Array(NUM_FLIES);
+const depth      = new Float32Array(NUM_FLIES);  // 0=far, 1=near
+const hue        = new Float32Array(NUM_FLIES);  // bioluminescent color
 
 let simTime = 0, synced = false;
 
 function initFlies() {
     for (let i = 0; i < NUM_FLIES; i++) {
         phases[i] = Math.random();
-        freqs[i]  = 0.55 + Math.random() * 0.15;  // wider frequency spread
+        freqs[i]  = 0.55 + Math.random() * 0.15;
         posX[i]   = 0.08 + Math.random() * 0.84;
         posY[i]   = 0.08 + Math.random() * 0.84;
-        // Random slow drift direction
+
+        // Depth: cubic distribution favoring mid-distance
+        depth[i] = Math.pow(Math.random(), 0.7);
+
+        // Bioluminescent hues: blue-green spectrum (0.28–0.55 in HSV)
+        // with occasional warm outliers
+        if (Math.random() < 0.15) {
+            hue[i] = 0.10 + Math.random() * 0.12;  // rare warm amber/yellow
+        } else {
+            hue[i] = 0.28 + Math.random() * 0.27;  // blue-green-cyan
+        }
+
+        // Speed scales with depth — near flies move faster
+        const speed = (0.002 + Math.random() * 0.005) * (0.3 + depth[i] * 0.7);
         const angle = Math.random() * Math.PI * 2;
-        const speed = 0.003 + Math.random() * 0.006;
         velX[i] = Math.cos(angle) * speed;
         velY[i] = Math.sin(angle) * speed;
     }
@@ -199,7 +227,7 @@ function simStep(dt) {
         // Occasional random nudge to drift direction
         if (Math.random() < 0.002) {
             const angle = Math.random() * Math.PI * 2;
-            const speed = 0.003 + Math.random() * 0.006;
+            const speed = (0.002 + Math.random() * 0.005) * (0.3 + depth[i] * 0.7);
             velX[i] = Math.cos(angle) * speed;
             velY[i] = Math.sin(angle) * speed;
         }
@@ -284,15 +312,20 @@ const aQuad = gl.getAttribLocation(prog, 'a_quad');
 gl.enableVertexAttribArray(aQuad);
 gl.vertexAttribPointer(aQuad, 2, gl.FLOAT, false, 0, 0);
 
-// Instance data buffer
+// Instance data buffer: 6 floats per fly (vec4 a_fly + vec2 a_props)
+const FLOATS_PER_FLY = 6;
 const flyBuf = gl.createBuffer();
-const flyData = new Float32Array(NUM_FLIES * 4);
+const flyData = new Float32Array(NUM_FLIES * FLOATS_PER_FLY);
 gl.bindBuffer(gl.ARRAY_BUFFER, flyBuf);
 gl.bufferData(gl.ARRAY_BUFFER, flyData.byteLength, gl.DYNAMIC_DRAW);
 const aFly = gl.getAttribLocation(prog, 'a_fly');
 gl.enableVertexAttribArray(aFly);
-gl.vertexAttribPointer(aFly, 4, gl.FLOAT, false, 0, 0);
+gl.vertexAttribPointer(aFly, 4, gl.FLOAT, false, FLOATS_PER_FLY * 4, 0);
 gl.vertexAttribDivisor(aFly, 1);
+const aProps = gl.getAttribLocation(prog, 'a_props');
+gl.enableVertexAttribArray(aProps);
+gl.vertexAttribPointer(aProps, 2, gl.FLOAT, false, FLOATS_PER_FLY * 4, 16);
+gl.vertexAttribDivisor(aProps, 1);
 
 gl.bindVertexArray(null);
 
@@ -310,22 +343,24 @@ window.addEventListener('resize', resize);
 resize();
 
 function render() {
-    // Always render all flies (they have ambient glow)
     for (let i = 0; i < NUM_FLIES; i++) {
-        flyData[i * 4 + 0] = posX[i];
-        flyData[i * 4 + 1] = posY[i];
-        flyData[i * 4 + 2] = brightness[i];
-        flyData[i * 4 + 3] = voiceFlag[i];
+        const o = i * FLOATS_PER_FLY;
+        flyData[o + 0] = posX[i];
+        flyData[o + 1] = posY[i];
+        flyData[o + 2] = brightness[i];
+        flyData[o + 3] = depth[i];
+        flyData[o + 4] = hue[i];
+        flyData[o + 5] = voiceFlag[i];
     }
 
-    gl.clearColor(0.02, 0.025, 0.045, 1);  // warmer, brighter night sky
+    gl.clearColor(0.02, 0.025, 0.045, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     gl.bindVertexArray(vao);
     gl.uniform2f(uRes, canvas.width, canvas.height);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, flyBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, flyData.subarray(0, NUM_FLIES * 4));
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, flyData);
 
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, NUM_FLIES);
     gl.bindVertexArray(null);
