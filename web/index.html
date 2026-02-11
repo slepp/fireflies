@@ -17,9 +17,9 @@ canvas { display: block; width: 100vw; height: 100vh; }
 #overlay h1 { font-size: 2.5rem; margin-bottom: 0.5rem; }
 #overlay p { font-size: 1.1rem; color: #aa8855; }
 #hud {
-    position: fixed; top: 12px; left: 16px; color: #aa8855;
+    position: fixed; top: 12px; left: 16px; color: #bbccaa;
     font-size: 13px; font-family: monospace; pointer-events: none; z-index: 5;
-    text-shadow: 0 0 4px #000;
+    text-shadow: 0 0 6px #000, 0 0 3px #000;
 }
 #hud .sync { color: #6f6; font-weight: bold; }
 </style>
@@ -31,6 +31,86 @@ canvas { display: block; width: 100vw; height: 100vh; }
     <p>Click to start — Mirollo-Strogatz synchronization with sound</p>
 </div>
 <div id="hud"></div>
+
+<!-- ── Background Shader: moonlit meadow ──────────────────── -->
+<script id="bg_vs" type="x-shader/x-vertex">#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() { v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }
+</script>
+<script id="bg_fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+uniform float u_time;
+
+// Simple hash noise
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1,0)), f.x),
+               mix(hash(i + vec2(0,1)), hash(i + vec2(1,1)), f.x), f.y);
+}
+float fbm(vec2 p) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 4; i++) { v += a * noise(p); p *= 2.1; a *= 0.5; }
+    return v;
+}
+
+void main() {
+    vec2 uv = v_uv;
+    float t = u_time * 0.02;
+
+    // ── Sky gradient: deep blue top → navy-teal horizon ──
+    vec3 skyTop = vec3(0.02, 0.03, 0.08);
+    vec3 skyHorizon = vec3(0.06, 0.08, 0.13);
+    vec3 sky = mix(skyHorizon, skyTop, smoothstep(0.3, 0.9, uv.y));
+
+    // ── Moon ──
+    vec2 moonPos = vec2(0.78, 0.82);
+    float moonD = length(uv - moonPos);
+    float moon = smoothstep(0.04, 0.035, moonD);
+    vec3 moonCol = vec3(0.85, 0.88, 0.75);
+    // Moonlight haze
+    float haze = exp(-moonD * 6.0) * 0.08;
+    sky += moonCol * (moon * 0.5 + haze);
+
+    // ── Stars ──
+    float stars = smoothstep(0.97, 1.0, hash(floor(uv * 200.0))) * 0.3;
+    stars *= smoothstep(0.35, 0.6, uv.y);  // only in sky
+    sky += vec3(stars);
+
+    // ── Treeline silhouette ──
+    float treeline = 0.32 + 0.06 * fbm(vec2(uv.x * 8.0 + 2.0, 0.0));
+    // Individual tree bumps
+    treeline += 0.04 * smoothstep(0.0, 1.0, sin(uv.x * 25.0 + 1.5)) *
+                smoothstep(0.0, 1.0, sin(uv.x * 37.0 + 3.0));
+    float inTrees = smoothstep(treeline + 0.01, treeline - 0.01, uv.y);
+    vec3 treeCol = vec3(0.015, 0.025, 0.02);
+
+    // ── Grass / meadow ──
+    float grassLine = 0.18 + 0.015 * sin(uv.x * 40.0) + 0.008 * sin(uv.x * 97.0);
+    float inGrass = smoothstep(grassLine + 0.02, grassLine - 0.01, uv.y);
+    // Grass has slight texture
+    float grassTex = 0.9 + 0.1 * fbm(uv * vec2(60.0, 30.0) + t);
+    vec3 grassCol = vec3(0.02, 0.04, 0.02) * grassTex;
+    // Foreground grass lighter (moonlit)
+    grassCol += vec3(0.01, 0.015, 0.008) * smoothstep(0.18, 0.0, uv.y);
+
+    // ── Compose ──
+    vec3 col = sky;
+    col = mix(col, treeCol, inTrees);
+    col = mix(col, grassCol, inGrass);
+
+    // Subtle moonlight wash on the whole scene
+    col += vec3(0.01, 0.012, 0.015) * smoothstep(0.0, 0.5, uv.y);
+
+    fragColor = vec4(col, 1.0);
+}
+</script>
 
 <!-- ── Vertex Shader (instanced glow quads) ──────────────── -->
 <script id="vs" type="x-shader/x-vertex">#version 300 es
@@ -94,7 +174,9 @@ void main() {
     float sat = 0.4 + v_bri * 0.4;
     vec3 col = hsv2rgb(v_hue, sat, 1.0);
 
-    fragColor = vec4(col * intensity, 1.0);
+    // Premultiplied alpha for screen-like blend over background
+    float alpha = min(intensity * 1.5, 0.95);
+    fragColor = vec4(col * intensity, alpha);
 }
 </script>
 
@@ -281,7 +363,7 @@ function updateAudio() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  WebGL (instanced glow quads + additive blending)
+//  WebGL (background scene + instanced firefly glows)
 // ═══════════════════════════════════════════════════════════════
 const canvas = document.getElementById('c');
 const gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
@@ -294,17 +376,33 @@ function mkShader(src, type) {
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
     return s;
 }
-const prog = gl.createProgram();
-gl.attachShader(prog, mkShader(document.getElementById('vs').textContent, gl.VERTEX_SHADER));
-gl.attachShader(prog, mkShader(document.getElementById('fs').textContent, gl.FRAGMENT_SHADER));
-gl.linkProgram(prog);
-gl.useProgram(prog);
+function mkProgram(vsId, fsId) {
+    const p = gl.createProgram();
+    gl.attachShader(p, mkShader(document.getElementById(vsId).textContent, gl.VERTEX_SHADER));
+    gl.attachShader(p, mkShader(document.getElementById(fsId).textContent, gl.FRAGMENT_SHADER));
+    gl.linkProgram(p);
+    return p;
+}
 
-// VAO
+// ── Background program ──
+const bgProg = mkProgram('bg_vs', 'bg_fs');
+const bgVao = gl.createVertexArray();
+gl.bindVertexArray(bgVao);
+const bgBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const bgPos = gl.getAttribLocation(bgProg, 'a_pos');
+gl.enableVertexAttribArray(bgPos);
+gl.vertexAttribPointer(bgPos, 2, gl.FLOAT, false, 0, 0);
+gl.bindVertexArray(null);
+const bgUTime = gl.getUniformLocation(bgProg, 'u_time');
+
+// ── Firefly program ──
+const prog = mkProgram('vs', 'fs');
+
 const vao = gl.createVertexArray();
 gl.bindVertexArray(vao);
 
-// Quad vertices (shared by all instances)
 const quadBuf = gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
@@ -312,7 +410,6 @@ const aQuad = gl.getAttribLocation(prog, 'a_quad');
 gl.enableVertexAttribArray(aQuad);
 gl.vertexAttribPointer(aQuad, 2, gl.FLOAT, false, 0, 0);
 
-// Instance data buffer: 6 floats per fly (vec4 a_fly + vec2 a_props)
 const FLOATS_PER_FLY = 6;
 const flyBuf = gl.createBuffer();
 const flyData = new Float32Array(NUM_FLIES * FLOATS_PER_FLY);
@@ -330,8 +427,6 @@ gl.vertexAttribDivisor(aProps, 1);
 gl.bindVertexArray(null);
 
 const uRes = gl.getUniformLocation(prog, 'u_resolution');
-gl.enable(gl.BLEND);
-gl.blendFunc(gl.ONE, gl.ONE);
 
 function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -343,6 +438,7 @@ window.addEventListener('resize', resize);
 resize();
 
 function render() {
+    // Pack fly data
     for (let i = 0; i < NUM_FLIES; i++) {
         const o = i * FLOATS_PER_FLY;
         flyData[o + 0] = posX[i];
@@ -353,16 +449,24 @@ function render() {
         flyData[o + 5] = voiceFlag[i];
     }
 
-    gl.clearColor(0.02, 0.025, 0.045, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    // Pass 1: background scene (no blending)
+    gl.disable(gl.BLEND);
+    gl.useProgram(bgProg);
+    gl.uniform1f(bgUTime, simTime);
+    gl.bindVertexArray(bgVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    gl.bindVertexArray(vao);
+    // Pass 2: firefly glows (additive blend over background)
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE);  // premultiplied additive
+    gl.useProgram(prog);
     gl.uniform2f(uRes, canvas.width, canvas.height);
 
+    gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, flyBuf);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, flyData);
-
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, NUM_FLIES);
+
     gl.bindVertexArray(null);
 }
 
