@@ -7,7 +7,7 @@ A hardware simulation of [firefly synchronization](https://en.wikipedia.org/wiki
 - **5 LED fireflies** blink at slightly different rates (~1.4–1.6 s periods)
 - **Phase-gated pulse coupling** gradually pulls them into synchronization
 - **PWM brightness** creates smooth flash-then-fade envelopes on each LED
-- **I2S audio** — each firefly plays a tone on an A minor pentatonic scale (A4, C5, D5, E5, G5), filtered through a 1-pole IIR low-pass (~2.1 kHz cutoff) with soft-attack envelopes
+- **I2S audio** — each firefly plays a sine tone on an A minor pentatonic scale (A4, C5, D5, E5, G5) via BRAM wavetable, with soft-attack envelopes and Haas stereo delay
 - **UART telemetry** streams phase/brightness data at ~11 Hz for a live terminal UI
 - **Auto-disruption** — every ~45 seconds, an LFSR scrambles the phases so the synchronization process replays from scratch
 
@@ -32,13 +32,14 @@ A hardware simulation of [firefly synchronization](https://en.wikipedia.org/wiki
     │       └── PWM Brightness (linear decay in flash zone)
     │
     ├── Audio Pipeline (serialized, 1 channel/clock)
-    │       ├── 5× Tone DDS (16-bit, 440–784 Hz)
+    │       ├── 5× Tone DDS (16-bit, 440–784 Hz) + Sine Wavetable (256×16 BRAM)
     │       ├── Soft-Attack Envelope (+3/sample ramp, ~1.8 ms)
-    │       ├── 1-Pole IIR Filter (cutoff ~2.1 kHz)
+    │       ├── Rule 30 CA Melody (C major pentatonic, activates on sync)
+    │       ├── Haas Stereo (BRAM delay line, ~0.36 ms)
     │       └── I2S Serializer (46.875 kHz, 16-bit, standard format)
     │
     ├── UART TX (115200 8N1)
-    │       └── 26-byte packets: sync + 5×(phase + brightness)
+    │       └── 16-byte packets: sync + 5×(phase_hi + phase_lo + brightness)
     │
     └── Disruption Timer (LFSR + 29-bit counter, ~45 s period)
 ```
@@ -50,8 +51,9 @@ A hardware simulation of [firefly synchronization](https://en.wikipedia.org/wiki
 Requires the open-source iCE40 toolchain: [Yosys](https://github.com/YosysHQ/yosys), [nextpnr](https://github.com/YosysHQ/nextpnr), [IceStorm](https://github.com/YosysHQ/icestorm).
 
 ```bash
-make          # synthesize, place & route, pack bitstream
-make prog     # program the iCEstick via USB
+make                    # synthesize fireflies (default)
+make PROJ=musicbox      # synthesize musicbox instead
+make prog               # program the iCEstick via USB
 ```
 
 ## Monitor TUI
@@ -83,7 +85,7 @@ Each firefly is a 32-bit DDS phase accumulator with a slightly different tuning 
 
 ### Audio
 
-The audio pipeline is time-multiplexed: a single set of arithmetic (adder, subtractor, shifter) processes all 5 channels sequentially during clock cycles 1–5 of each PWM period. Each voice is a square wave (from tone DDS MSB) amplitude-modulated by a soft-attack envelope, then smoothed by a 1-pole IIR filter (`y += (x-y)>>2`, cutoff ~2.1 kHz). The mix is scaled to 16-bit and serialized over I2S at 46.875 kHz.
+The audio pipeline is time-multiplexed: a single set of arithmetic processes all 5 channels sequentially during clock cycles 1–5 of each PWM period. Each voice reads a 256-entry sine wavetable from BRAM, amplitude-scaled by a shift-based envelope. When all five fireflies synchronize, a 16-cell Rule 30 cellular automaton selects notes from a C major pentatonic scale across 4 octaves — turning the sync event into a generative melody. Stereo imaging uses a BRAM-based Haas delay (~0.36 ms) that narrows when synced. The mix is serialized over I2S at 46.875 kHz.
 
 ### Zero-Crossing & Click Prevention
 
@@ -98,8 +100,24 @@ The audio pipeline is time-multiplexed: a single set of arithmetic (adder, subtr
 | `fireflies.v` | Complete RTL — oscillators, coupling, audio, I2S, UART |
 | `icestick.pcf` | Pin constraints for iCEstick |
 | `Makefile` | Build flow (yosys → nextpnr → icepack → iceprog) |
+| `musicbox.v` | Algorithmic wind chimes — 5 voices play random C major pentatonic notes at different tempos and octaves, sine wavetable synthesis |
 | `monitor.py` | Python TUI for serial telemetry display |
+| `web/index.html` | WebGL2 browser visualization — animated fireflies with synchronized audio oscillators |
+| `sim/tb_fireflies.cpp` | Verilator testbench — verifies sync convergence, disruption/re-sync, audio output, and UART telemetry over 100 simulated seconds |
+| `sim/sb_ram40_4k.v` | Behavioral model of iCE40 SB_RAM40_4K for simulation (256×16 mode) |
+
+## Web Demo
+
+`web/index.html` is a standalone WebGL2 visualization of the same firefly synchronization algorithm. Open it in a browser — no build step required. Click to start; fireflies synchronize their flashes with spatial audio using the Web Audio API.
+
+## Simulation
+
+```bash
+make sim    # build and run Verilator testbench (~2 min for 100 simulated seconds)
+```
+
+The testbench verifies phase convergence, disruption recovery, non-zero audio output, and valid UART telemetry packets.
 
 ## License
 
-Public domain. Do whatever you want with it.
+MIT — see [LICENSE](LICENSE).
